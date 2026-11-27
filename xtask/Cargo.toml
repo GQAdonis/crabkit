@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+protox = "0.10"
+prost-build = "0.14"
+prost-types = "0.14"
+prost = "0.14"
