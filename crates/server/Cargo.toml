@@ -1,0 +1,32 @@
+[package]
+name = "crabkit-server"
+description = "crabkit: a LiveKit-compatible SFU in Rust (thread-per-core, io_uring)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crabkit"
+path = "src/main.rs"
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+snmalloc = ["dep:snmalloc-rs"]
+
+[dependencies]
+crabkit-config.workspace = true
+crabkit-service.workspace = true
+clap.workspace = true
+crabkit-auth.workspace = true
+crabkit-proto.workspace = true
+crabkit-redis.workspace = true
+compio = { workspace = true, features = ["runtime"] }
+aws-lc-rs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true
+mimalloc = { workspace = true, optional = true }
+tikv-jemallocator = { workspace = true, optional = true }
+snmalloc-rs = { workspace = true, optional = true }
