@@ -1,0 +1,18 @@
+[package]
+name = "crabkit-redis"
+description = "Minimal pipelining Redis (RESP2) client for compio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+compio = { workspace = true, features = ["net", "io", "runtime", "time"] }
+crossfire.workspace = true
+redis-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+compio = { workspace = true, features = ["net", "io", "runtime", "time", "macros"] }
