@@ -1,0 +1,5 @@
+/target
+*.log
+/e2e/bin
+/bench/bin
+/e2e/io/.media
