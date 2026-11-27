@@ -1,0 +1,13 @@
+[package]
+name = "crabkit-protojson"
+description = "protojson (proto3 JSON mapping) for LiveKit messages via prost-reflect + sonic-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crabkit-proto.workspace = true
+prost-reflect.workspace = true
+sonic-rs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
