@@ -1,0 +1,39 @@
+[package]
+name = "crabkit-service"
+description = "HTTP/WebSocket signaling, Twirp RoomService and shard routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crabkit-proto.workspace = true
+crabkit-protojson.workspace = true
+crabkit-auth.workspace = true
+crabkit-config.workspace = true
+crabkit-http.workspace = true
+crabkit-rt.workspace = true
+crabkit-rtc.workspace = true
+crabkit-sfu.workspace = true
+crabkit-webhook.workspace = true
+compio = { workspace = true, features = ["net", "runtime", "time", "io"] }
+crabkit-turn.workspace = true
+rustls.workspace = true
+rustc-hash.workspace = true
+fastrand.workspace = true
+aws-lc-rs.workspace = true
+libc.workspace = true
+socket2.workspace = true
+crossfire.workspace = true
+bytes.workspace = true
+base64.workspace = true
+sonic-rs.workspace = true
+serde.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+str0m.workspace = true
+flate2.workspace = true
+crabkit-redis.workspace = true
+crabkit-psrpc.workspace = true
+prost.workspace = true
+crabkit-io.workspace = true
+httparse.workspace = true
