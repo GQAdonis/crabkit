@@ -1,0 +1,8 @@
+[package]
+name = "crabkit-sfu"
+description = "Sans-IO SFU building blocks: codec parsing, RTP munging, simulcast selection, audio levels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
