@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crabkit demo</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e6e8ee; --muted:#8a92a6; --accent:#ff6b3d; --ok:#3ecf8e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; } header h1 span { color:var(--accent); }
+  #status { color:var(--muted); margin-left:auto; }
+  form, .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  input, button { font:inherit; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); }
+  button { cursor:pointer; } button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  main { display:grid; grid-template-columns: 1fr 300px; height: calc(100vh - 57px); }
+  #stage { padding:12px; overflow:auto; display:flex; flex-direction:column; gap:12px; }
+  #grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap:10px; }
+  .tile { position:relative; background:#000; border-radius:10px; overflow:hidden; aspect-ratio:16/9; border:2px solid transparent; }
+  .tile.speaking { border-color: var(--ok); }
+  .tile video { width:100%; height:100%; object-fit:cover; }
+  .tile .label { position:absolute; left:8px; bottom:8px; background:#000a; padding:2px 8px; border-radius:6px; font-size:12px; }
+  .tile .q { position:absolute; right:8px; top:8px; background:#000a; padding:2px 6px; border-radius:6px; font-size:11px; }
+  aside { border-left:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  aside h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:12px 12px 6px; }
+  #people { list-style:none; margin:0; padding:0 12px; }
+  #people li { padding:4px 0; display:flex; justify-content:space-between; color:var(--text); }
+  #people li small { color:var(--muted); }
+  #chat { flex:1; overflow:auto; padding:0 12px; min-height:0; }
+  #chat p { margin:4px 0; } #chat b { color:var(--accent); }
+  #chatform { padding:12px; border-top:1px solid var(--line); } #chatform input { flex:1; }
+  #stats { font:12px ui-monospace, monospace; color:var(--muted); white-space:pre; padding:0 12px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>crab</span>kit demo</h1>
+  <form id="join">
+    <input id="room" value="demo" placeholder="room" size="10">
+    <input id="name" placeholder="your name" size="12">
+    <button class="primary" id="joinBtn">Join</button>
+  </form>
+  <div class="bar">
+    <button id="mic" disabled>Mic</button>
+    <button id="cam" disabled>Camera</button>
+    <button id="screen" disabled>Share screen</button>
+    <button id="leave" disabled>Leave</button>
+  </div>
+  <div id="status">not connected</div>
+</header>
+<main>
+  <section id="stage"><div id="grid"></div></section>
+  <aside>
+    <h2>Participants</h2><ul id="people"></ul>
+    <h2>Connection</h2><div id="stats">–</div>
+    <h2>Chat</h2><div id="chat"></div>
+    <form id="chatform" class="bar"><input id="msg" placeholder="message" disabled><button id="send" disabled>Send</button></form>
+  </aside>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.js"></script>
+<script>
+const LK = LivekitClient;
+const $ = (id) => document.getElementById(id);
+let room;
+
+const QUALITY = { excellent: '●●●', good: '●●○', poor: '●○○', lost: '○○○', unknown: '…' };
+
+function tileFor(p) {
+  let t = document.querySelector(`[data-sid="${p.sid}"]`);
+  if (!t) {
+    t = document.createElement('div');
+    t.className = 'tile'; t.dataset.sid = p.sid;
+    t.innerHTML = '<video autoplay playsinline muted></video><div class="label"></div><div class="q"></div>';
+    $('grid').append(t);
+  }
+  t.querySelector('.label').textContent = (p.name || p.identity) + (p === room.localParticipant ? ' (you)' : '');
+  t.querySelector('.q').textContent = QUALITY[p.connectionQuality] || '';
+  return t;
+}
+
+function render() {
+  if (!room) return;
+  const all = [room.localParticipant, ...room.remoteParticipants.values()];
+  document.querySelectorAll('.tile').forEach((t) => { if (!all.some((p) => p.sid === t.dataset.sid)) t.remove(); });
+  for (const p of all) {
+    const t = tileFor(p);
+    const video = t.querySelector('video');
+    const pub = p.getTrackPublication(LK.Track.Source.ScreenShare) || p.getTrackPublication(LK.Track.Source.Camera);
+    if (pub && pub.track && video.dataset.track !== pub.trackSid) { pub.track.attach(video); video.dataset.track = pub.trackSid; }
+    t.classList.toggle('speaking', p.isSpeaking);
+  }
+  $('people').innerHTML = all.map((p) =>
+    `<li><span>${esc(p.name || p.identity)}${p.kind === LK.ParticipantKind?.AGENT ? ' 🤖' : ''}</span><small>${p.isMicrophoneEnabled ? '🎤' : ''}${p.isCameraEnabled ? '📷' : ''} ${QUALITY[p.connectionQuality] || ''}</small></li>`).join('');
+}
+
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c])); }
+function say(who, text) { const el = document.createElement('p'); el.innerHTML = `<b>${esc(who)}:</b> ${esc(text)}`; $('chat').append(el); $('chat').scrollTop = 1e9; }
+
+async function stats() {
+  if (!room || room.state !== 'connected') return;
+  const pc = room.engine?.pcManager?.subscriber?.pc || room.engine?.pcManager?.publisher?.pc;
+  let line = `server  ${room.serverInfo?.version ?? '?'} (${room.serverInfo?.region || 'local'})\nroom    ${room.name}  sid ${await room.getSid()}`;
+  if (pc) {
+    const r = await pc.getStats();
+    let pair; r.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = r.get(s.selectedCandidatePairId); });
+    if (pair) {
+      const l = r.get(pair.localCandidateId), rem = r.get(pair.remoteCandidateId);
+      line += `\nice     ${l?.candidateType}/${l?.protocol} → ${rem?.address}:${rem?.port}\nrtt     ${pair.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000).toFixed(1) + ' ms' : '–'}`;
+    }
+  }
+  $('stats').textContent = line;
+}
+
+$('join').onsubmit = async (e) => {
+  e.preventDefault();
+  $('joinBtn').disabled = true; $('status').textContent = 'connecting…';
+  try {
+    const q = new URLSearchParams({ room: $('room').value || 'demo', name: $('name').value || 'guest' });
+    const { token, url } = await (await fetch('token.php?' + q)).json();
+    room = new LK.Room({ adaptiveStream: true, dynacast: true });
+    room
+      .on(LK.RoomEvent.ParticipantConnected, (p) => { say('system', `${p.name || p.identity} joined`); render(); })
+      .on(LK.RoomEvent.ParticipantDisconnected, (p) => { say('system', `${p.name || p.identity} left`); render(); })
+      .on(LK.RoomEvent.TrackSubscribed, (track) => { if (track.kind === 'audio') document.body.append(track.attach()); render(); })
+      .on(LK.RoomEvent.TrackUnsubscribed, (track) => { track.detach().forEach((el) => el.remove()); render(); })
+      .on(LK.RoomEvent.LocalTrackPublished, render).on(LK.RoomEvent.LocalTrackUnpublished, render)
+      .on(LK.RoomEvent.TrackMuted, render).on(LK.RoomEvent.TrackUnmuted, render)
+      .on(LK.RoomEvent.ActiveSpeakersChanged, render).on(LK.RoomEvent.ConnectionQualityChanged, render)
+      .on(LK.RoomEvent.ParticipantAttributesChanged, render)
+      .on(LK.RoomEvent.Reconnecting, () => ($('status').textContent = 'reconnecting…'))
+      .on(LK.RoomEvent.Reconnected, () => ($('status').textContent = 'connected'))
+      .on(LK.RoomEvent.Disconnected, () => { $('status').textContent = 'disconnected'; setButtons(false); $('grid').innerHTML = ''; $('people').innerHTML = ''; });
+    room.registerTextStreamHandler('lk.chat', async (reader, info) => say(room.getParticipantByIdentity(info.identity)?.name || info.identity, await reader.readAll()));
+    await room.connect(url, token);
+    $('status').textContent = `connected to ${room.name}`;
+    setButtons(true); render();
+    try { await room.localParticipant.enableCameraAndMicrophone(); } catch (err) { say('system', 'camera/mic: ' + err.message); }
+    render();
+  } catch (err) {
+    $('status').textContent = 'failed: ' + err.message; $('joinBtn').disabled = false;
+  }
+};
+
+function setButtons(on) {
+  for (const id of ['mic', 'cam', 'screen', 'leave', 'msg', 'send']) $(id).disabled = !on;
+  $('joinBtn').disabled = on;
+}
+$('mic').onclick = async () => { await room.localParticipant.setMicrophoneEnabled(!room.localParticipant.isMicrophoneEnabled); render(); };
+$('cam').onclick = async () => { await room.localParticipant.setCameraEnabled(!room.localParticipant.isCameraEnabled); render(); };
+$('screen').onclick = async () => { await room.localParticipant.setScreenShareEnabled(!room.localParticipant.isScreenShareEnabled); render(); };
+$('leave').onclick = () => room.disconnect();
+$('chatform').onsubmit = async (e) => {
+  e.preventDefault(); const text = $('msg').value.trim(); if (!text) return;
+  await room.localParticipant.sendText(text, { topic: 'lk.chat' });
+  say('you', text); $('msg').value = '';
+};
+setInterval(stats, 1000);
+$('name').value = 'guest' + Math.floor(Math.random() * 1000);
+</script>
+</body>
+</html>
