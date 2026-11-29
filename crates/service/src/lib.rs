@@ -5,6 +5,8 @@ mod agents;
 mod auth;
 mod cluster;
 mod ctx;
+pub mod keyspace;
+mod limits;
 mod psrpc;
 mod metrics;
 mod moves;
@@ -66,9 +68,16 @@ impl Server {
             ..Default::default()
         };
         let shards = rt_cfg.resolved_threads();
+        let nofile = limits::raise_nofile();
+        let conn_limit = limits::per_shard_limit(config.crabkit.max_connections_per_shard, nofile, shards);
+        if nofile < 65_536 {
+            tracing::warn!(nofile, "file descriptor limit is low for a media server; raise it (ulimit -n / LimitNOFILE)");
+        }
         let media = net::media_plan(&config, shards)?;
         tracing::info!(
             shards,
+            nofile,
+            conn_limit,
             port = config.port,
             media = ?media.iter().map(|m| m.iter().map(|(_, a)| *a).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "starting crabkit {VERSION}"
@@ -90,10 +99,16 @@ impl Server {
             draining: Default::default(),
             agent_workers: Default::default(),
             stopping: Default::default(),
+            conn_limit,
+            last_heartbeat: Default::default(),
+            load_tracks: Default::default(),
+            load_bytes_per_sec: Default::default(),
+            keyspace: keyspace::Keyspace::new(config.crabkit.cluster_keyspace),
             ice_base: net::ice_servers(&config, turn.as_ref().is_some_and(|t| !t.udp_urls.is_empty())),
             turn: turn.map(Arc::new),
             config,
         });
+        cluster::init_forward_token(&svc.secrets);
         let svc_handle = svc.clone();
         let mut listeners = net::bind_listeners(&svc.config, shards)?;
         // prometheus: one extra listener, served by shard 0 like any HTTP port
@@ -122,7 +137,10 @@ impl Server {
             };
             async move {
                 if let Err(e) = shard_main(ctx, load, svc, notifier, listeners, media, webhook).await {
-                    tracing::error!("shard failed: {e}");
+                    // a node with a dead shard silently loses every room
+                    // hashed to it: exit so the supervisor restarts us
+                    tracing::error!("shard failed, exiting: {e}");
+                    std::process::exit(1);
                 }
             }
         })?;
@@ -158,6 +176,11 @@ impl Server {
         self.on_shards(|st| st.shard.engine.borrow().stats().participants).into_iter().sum()
     }
 
+    /// `crabkit.max_drain_time` (zero: wait for every participant).
+    pub fn max_drain_time(&self) -> Duration {
+        self.svc.config.crabkit.max_drain_time
+    }
+
     /// Stop attracting new rooms (cluster state `SHUTTING_DOWN`); existing
     /// rooms keep running until their participants leave.
     pub fn drain(&self) {
@@ -169,18 +192,28 @@ impl Server {
     pub fn shutdown(&self) {
         self.svc.draining.store(true, Ordering::Release);
         self.svc.stopping.store(true, Ordering::Release);
+        let (done_tx, done_rx) = crossfire::oneshot::oneshot::<()>();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
         let closed: usize = self
-            .on_shards(|st| {
+            .on_shards(move |st| {
                 let n = st.shard.engine.borrow_mut().close_all(crabkit_proto::DisconnectReason::ServerShutdown, Instant::now());
                 st.pump_events();
-                if st.id.index() == 0 {
+                if st.id.index() == 0
+                    && let Some(tx) = done_tx.lock().ok().and_then(|mut t| t.take())
+                {
                     let st = st.clone();
-                    compio::runtime::spawn(async move { cluster::unregister(&st).await }).detach();
+                    compio::runtime::spawn(async move {
+                        cluster::unregister(&st).await;
+                        tx.send(());
+                    })
+                    .detach();
                 }
                 n
             })
             .into_iter()
             .sum();
+        // leave the registry before exiting, so no node routes to us meanwhile
+        let _ = done_rx.recv_timeout(Duration::from_secs(3));
         // room_finished webhooks need a moment longer than leave messages
         let grace = match (closed, self.svc.config.webhook.urls.is_empty()) {
             (0, _) => 100,
@@ -202,8 +235,9 @@ async fn shard_main(
     webhook: Option<(crabkit_webhook::Queue, Option<crabkit_webhook::WebhookConfig>)>,
 ) -> io::Result<()> {
     let cfg = &svc.config;
+    let limiter = limits::ConnLimiter::new(svc.conn_limit, cfg.crabkit.max_connections_per_ip);
     if let Some(turn) = svc.turn.clone() {
-        turn::TurnShard::start(turn, ctx.id.index(), ctx.mesh.len())?;
+        turn::TurnShard::start(turn, ctx.id.index(), ctx.mesh.len(), limiter.clone())?;
     }
     // ICE-TCP listeners first: only advertise TCP candidates we can serve
     let mut ice_tcp = Vec::new();
@@ -251,8 +285,12 @@ async fn shard_main(
     let (shard, recv) = Shard::new(Rc::new(engine_cfg), &media)?;
     {
         let mesh = ctx.mesh.clone();
-        let tx: crabkit_rtc::RelaySender = Box::new(move |to, msgs| {
-            let _ = mesh.send(crabkit_rt::ShardId(to), ShardMsg::Relay(msgs));
+        let tx: crabkit_rtc::RelaySender = Box::new(move |to, msgs, lane| {
+            let (to, msg) = (crabkit_rt::ShardId(to), ShardMsg::Relay(msgs));
+            match lane {
+                crabkit_rtc::Lane::Control => mesh.send(to, msg).is_ok(),
+                crabkit_rtc::Lane::Media => mesh.try_send_media(to, msg).is_ok(),
+            }
         });
         shard.engine.borrow_mut().set_mesh(ctx.id.0, load, tx);
     }
@@ -260,10 +298,9 @@ async fn shard_main(
     let redis = if cfg.redis.is_configured() {
         match crabkit_redis::Client::connect(cluster::redis_options(&cfg.redis)).await {
             Ok(c) => Some(c),
-            Err(e) => {
-                tracing::error!("redis unavailable, running as a single node: {e}");
-                None
-            }
+            // running as a lone node next to a cluster splits rooms between
+            // the two: refuse to start instead
+            Err(e) => return Err(io::Error::other(format!("redis unavailable: {e}"))),
         }
     } else {
         None
@@ -289,10 +326,14 @@ async fn shard_main(
         agents: Default::default(),
         nodes: Default::default(),
         links: Default::default(),
+        limiter,
     });
     {
         let reg = st.links.clone();
         st.shard.engine.borrow_mut().set_link_sender(Box::new(move |link, frame| reg.send(link, frame)));
+    }
+    if ctx.id.index() == 0 {
+        compio::runtime::spawn(limits::sample_load(st.clone())).detach();
     }
     if ctx.id.index() == 0 && st.redis.is_some() {
         // reachable intra-cluster address: a specific bind address if the
@@ -386,8 +427,14 @@ async fn shard_main(
             loop {
                 match listener.accept().await {
                     Ok((stream, remote)) => {
+                        let Some(guard) = st.limiter.admit(remote.ip()) else { continue };
                         let _ = stream.set_nodelay(true);
-                        compio::runtime::spawn(net::serve_ice_tcp(st.clone(), stream, remote, adv)).detach();
+                        let st = st.clone();
+                        compio::runtime::spawn(async move {
+                            net::serve_ice_tcp(st, stream, remote, adv).await;
+                            drop(guard);
+                        })
+                        .detach();
                     }
                     Err(e) => {
                         tracing::warn!("ice-tcp accept: {e}");
@@ -408,8 +455,14 @@ async fn shard_main(
             loop {
                 match listener.accept().await {
                     Ok((stream, remote)) => {
+                        let Some(guard) = st.limiter.admit(remote.ip()) else { continue };
                         let _ = stream.set_nodelay(true);
-                        compio::runtime::spawn(net::serve_http(st.clone(), stream, remote)).detach();
+                        let st = st.clone();
+                        compio::runtime::spawn(async move {
+                            net::serve_http(st, stream, remote).await;
+                            drop(guard);
+                        })
+                        .detach();
                     }
                     Err(e) => {
                         tracing::warn!("accept: {e}");

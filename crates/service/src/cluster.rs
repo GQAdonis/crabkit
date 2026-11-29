@@ -21,22 +21,61 @@ use compio::BufResult;
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpStream;
 use crabkit_http::{Request, Response};
-use crabkit_proto::{self as pb, Message};
+use crabkit_proto as pb;
 
 use crate::ctx::ShardState;
 
-const NODES: &str = "nodes";
-const ROOM_NODE: &str = "room_node_map";
-const ROOMS: &str = "rooms";
-const ADDRS: &str = "crabkit_node_addrs";
 const HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 /// direct forwarding: connect timeout, and how long a failed address is
 /// skipped (psrpc meanwhile)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(10);
-const DEAD_AFTER_S: i64 = 10;
+/// How long a forwarded Twirp/WHIP call may take end to end.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the node list read for placement is reused (per shard).
+const NODE_CACHE_FOR: Duration = Duration::from_secs(1);
+/// Nodes dead this long are removed from `nodes` and `crabkit_node_addrs`
+/// (crashed pods would otherwise pile up there forever).
+const PRUNE_DEAD_AFTER_S: i64 = 15 * 60;
 /// Set on forwarded requests so the owner serves them locally (no loops).
+/// Its value is a token derived from the cluster's API secrets, so a client
+/// cannot set it to skip routing and split a room across nodes.
 pub const FORWARDED: &str = "x-crabkit-forwarded";
+
+static FORWARD_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Derive the forwarding token (every node of a cluster shares its API keys).
+pub fn init_forward_token(secrets: &std::collections::HashMap<String, String>) {
+    use aws_lc_rs::hmac;
+    let mut keys: Vec<_> = secrets.iter().collect();
+    keys.sort();
+    let mut material = Vec::new();
+    for (k, s) in keys {
+        material.extend_from_slice(k.as_bytes());
+        material.push(0);
+        material.extend_from_slice(s.as_bytes());
+        material.push(0);
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &material);
+    let tag = hmac::sign(&key, b"crabkit cluster forwarding v1");
+    let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let _ = FORWARD_TOKEN.set(hex);
+}
+
+fn forward_token() -> &'static str {
+    FORWARD_TOKEN.get().map_or("", String::as_str)
+}
+
+/// Whether `req` was forwarded by another node of this cluster.
+pub fn is_forwarded(req: &Request) -> bool {
+    let token = forward_token();
+    !token.is_empty()
+        && req.header(FORWARDED).is_some_and(|v| {
+            // constant-time compare
+            v.len() == token.len() && v.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        })
+}
+
 
 pub enum Route {
     Local,
@@ -45,6 +84,9 @@ pub enum Route {
     /// a livekit-server node (psrpc only) with this id
     Peer(String),
     NotFound,
+    /// Redis cannot be reached and the room is not hosted here: serving it
+    /// locally could split it across nodes, so the client should retry
+    Unavailable,
 }
 
 fn unix_s() -> i64 {
@@ -65,11 +107,57 @@ pub fn redis_options(cfg: &crabkit_config::RedisConfig) -> crabkit_redis::Option
     }
 }
 
-async fn alive_node(redis: &crabkit_redis::Client, id: &str) -> Option<pb::Node> {
-    let raw = redis.hget(NODES, id).await.ok()??;
-    let node = pb::Node::decode(raw.as_slice()).ok()?;
-    let fresh = node.stats.as_ref().is_some_and(|s| unix_s() - s.updated_at <= DEAD_AFTER_S);
+fn dead_after_s(st: &ShardState) -> i64 {
+    st.svc.config.crabkit.node_dead_after.as_secs().max(3) as i64
+}
+
+async fn alive_node(st: &ShardState, redis: &crabkit_redis::Client, id: &str) -> Option<pb::Node> {
+    let node = st.svc.keyspace.node(redis, id).await.ok()??;
+    let fresh = node.stats.as_ref().is_some_and(|s| unix_s() - s.updated_at <= dead_after_s(st));
     fresh.then_some(node)
+}
+
+/// Placement among candidate nodes: drop nodes that are draining, dead or
+/// over the CPU limit, prefer this node's region, then pick the less loaded
+/// of two random candidates ("power of two choices"). Always choosing the
+/// single least-loaded node would send every new room to a freshly started
+/// node until its next heartbeat, which happens on every rolling deploy.
+fn choose_node(
+    nodes: &[(String, pb::Node)],
+    me: &str,
+    region: &str,
+    cpu_limit: f32,
+    now: i64,
+    dead_after: i64,
+) -> Option<String> {
+    let live: Vec<(&str, &pb::NodeStats, &str)> = nodes
+        .iter()
+        .filter(|(_, n)| n.state == pb::NodeState::Serving as i32)
+        .filter_map(|(id, n)| Some((id.as_str(), n.stats.as_ref()?, n.region.as_str())))
+        .filter(|(_, s, _)| now - s.updated_at <= dead_after)
+        .collect();
+    let under: Vec<_> = live.iter().filter(|(_, s, _)| cpu_limit <= 0.0 || s.cpu_load < cpu_limit).copied().collect();
+    // every node is busy: still place the room (on the least loaded) rather than fail it
+    let pool = if under.is_empty() { live } else { under };
+    let local: Vec<_> = pool.iter().filter(|(_, _, r)| !region.is_empty() && *r == region).copied().collect();
+    let pool = if local.is_empty() { pool } else { local };
+    let load = |s: &pb::NodeStats| (s.num_clients, s.num_rooms);
+    match pool.len() {
+        0 => None,
+        1 => Some(pool[0].0.to_owned()),
+        n => {
+            let a = fastrand::usize(..n);
+            let b = (a + 1 + fastrand::usize(..n - 1)) % n;
+            let (x, y) = (pool[a], pool[b]);
+            let pick = match load(x.1).cmp(&load(y.1)) {
+                std::cmp::Ordering::Less => x,
+                std::cmp::Ordering::Greater => y,
+                std::cmp::Ordering::Equal if y.0 == me => y,
+                std::cmp::Ordering::Equal => x,
+            };
+            Some(pick.0.to_owned())
+        }
+    }
 }
 
 impl ShardState {
@@ -85,53 +173,98 @@ impl ShardState {
         let Some(redis) = &self.redis else { return Route::Local };
         let me = &self.svc.node_id;
         for _ in 0..3 {
-            let owner = match redis.hget(ROOM_NODE, room).await {
-                Ok(o) => o.map(|v| String::from_utf8_lossy(&v).into_owned()),
-                Err(e) => {
-                    tracing::warn!("redis unavailable, serving {room} locally: {e}");
-                    return Route::Local;
-                }
+            let ks = self.svc.keyspace;
+            let owner = match ks.room_owner(redis, room).await {
+                Ok(o) => o,
+                Err(e) => return self.redis_down(room, &e).await,
             };
             match owner {
                 Some(id) if &id == me => return Route::Local,
                 Some(id) => {
-                    if alive_node(redis, &id).await.is_some() {
-                        return match redis.hget(ADDRS, &id).await {
-                            Ok(Some(addr)) => self.direct_or_psrpc(id, &addr).await,
-                            Ok(None) => Route::Peer(id),
-                            Err(_) => Route::Local,
-                        };
+                    if alive_node(self, redis, &id).await.is_some() {
+                        return self.route_to(redis, id, room).await;
                     }
                     // owner is dead: take the room over
                     if !create {
                         return Route::NotFound;
                     }
-                    tracing::warn!(room, dead = %id, "room owner is dead; reassigning");
-                    let _ = redis.hdel(ROOM_NODE, room).await;
+                    let target = self.placement(redis, node).await;
+                    match ks.take_over_room(redis, room, &id, &target).await {
+                        Ok(true) => {
+                            tracing::warn!(room, dead = %id, new = %target, "room owner is dead; reassigned");
+                            if &target == me {
+                                return Route::Local;
+                            }
+                            return self.route_to(redis, target, room).await;
+                        }
+                        Ok(false) => continue, // another node took it over first: re-read
+                        Err(e) => return self.redis_down(room, &e).await,
+                    }
                 }
                 None if !create => return Route::NotFound,
                 None => {
-                    let target = if !node.is_empty() && alive_node(redis, node).await.is_some() {
-                        node.to_owned()
-                    } else {
-                        self.pick_node(redis).await
-                    };
-                    match redis.hsetnx(ROOM_NODE, room, target.as_bytes()).await {
+                    let target = self.placement(redis, node).await;
+                    match ks.claim_room(redis, room, &target).await {
                         Ok(true) if &target == me => return Route::Local,
-                        Ok(true) => {
-                            return match redis.hget(ADDRS, &target).await {
-                                Ok(Some(addr)) => self.direct_or_psrpc(target, &addr).await,
-                                Ok(None) => Route::Peer(target),
-                                Err(_) => Route::Local,
-                            };
-                        }
+                        Ok(true) => return self.route_to(redis, target, room).await,
                         Ok(false) => continue, // lost the race: re-read the winner
-                        Err(_) => return Route::Local,
+                        Err(e) => return self.redis_down(room, &e).await,
                     }
                 }
             }
         }
-        Route::Local
+        // ownership kept changing under us
+        Route::Unavailable
+    }
+
+    /// Route to `node`, which owns `room` and is not this node.
+    async fn route_to(&self, redis: &crabkit_redis::Client, node: String, room: &str) -> Route {
+        match self.svc.keyspace.node_addr(redis, &node).await {
+            Ok(Some(addr)) => self.direct_or_psrpc(node, &addr).await,
+            Ok(None) => Route::Peer(node),
+            Err(e) => self.redis_down(room, &e).await,
+        }
+    }
+
+    /// Redis failed mid-routing: keep serving a room this node already
+    /// hosts, refuse anything else (it may live on another node).
+    async fn redis_down(&self, room: &str, e: &crabkit_redis::Error) -> Route {
+        let shard = self.shard_for(room);
+        let name = room.to_owned();
+        let local = if shard == self.id {
+            self.shard.engine.borrow().room_exists(&name)
+        } else {
+            let (tx, rx) = crossfire::oneshot::oneshot::<bool>();
+            let msg = crate::ctx::ShardMsg::Exec(Box::new(move |st: &Rc<ShardState>| {
+                tx.send(st.shard.engine.borrow().room_exists(&name));
+            }));
+            match self.mesh.send(shard, msg) {
+                Ok(()) => rx.recv_async().await.unwrap_or(false),
+                Err(_) => false,
+            }
+        };
+        // once this node has been cut off longer than `node_dead_after`,
+        // others may have taken its rooms over: stop growing the local copy
+        let cut_off = unix_s() - self.svc.last_heartbeat.load(std::sync::atomic::Ordering::Acquire) > dead_after_s(self);
+        if local && cut_off {
+            tracing::warn!("redis unavailable past node_dead_after, refusing local room {room}: {e}");
+            Route::Unavailable
+        } else if local {
+            tracing::warn!("redis unavailable, serving local room {room}: {e}");
+            Route::Local
+        } else {
+            tracing::warn!("redis unavailable, refusing room {room}: {e}");
+            Route::Unavailable
+        }
+    }
+
+    /// Where a new room goes: `node` if given and alive (CreateRoom's
+    /// `node_id`), else [`choose_node`] over the live nodes.
+    async fn placement(&self, redis: &crabkit_redis::Client, node: &str) -> String {
+        if !node.is_empty() && alive_node(self, redis, node).await.is_some() {
+            return node.to_owned();
+        }
+        self.pick_node(redis).await
     }
 
     /// A crabkit owner: its HTTP port directly, or psrpc (configured, or
@@ -171,18 +304,21 @@ impl ShardState {
         let redis = self.redis.as_ref()?;
         let me = &self.svc.node_id;
         for _ in 0..3 {
-            match redis.hget(ROOM_NODE, room).await {
-                Ok(Some(v)) => {
-                    let id = String::from_utf8_lossy(&v).into_owned();
+            let ks = self.svc.keyspace;
+            match ks.room_owner(redis, room).await {
+                Ok(Some(id)) => {
                     if &id == me {
                         return None;
                     }
-                    if alive_node(redis, &id).await.is_some() {
+                    if alive_node(self, redis, &id).await.is_some() {
                         return Some(id);
                     }
-                    let _ = redis.hdel(ROOM_NODE, room).await;
+                    match ks.take_over_room(redis, room, &id, me).await {
+                        Ok(true) => return None,
+                        _ => continue,
+                    }
                 }
-                Ok(None) => match redis.hsetnx(ROOM_NODE, room, me.as_bytes()).await {
+                Ok(None) => match ks.claim_room(redis, room, me).await {
                     Ok(true) | Err(_) => return None,
                     Ok(false) => continue,
                 },
@@ -194,53 +330,61 @@ impl ShardState {
 
     /// A crabkit node's address for direct connections.
     pub async fn node_addr(&self, node: &str) -> Option<String> {
-        let v = self.redis.as_ref()?.hget(ADDRS, node).await.ok()??;
+        let v = self.svc.keyspace.node_addr(self.redis.as_ref()?, node).await.ok()??;
         Some(String::from_utf8_lossy(&v).into_owned())
     }
 
-    /// Least-loaded live node (by clients, then rooms); ourselves on ties.
+    /// A live node for a new room (see [`choose_node`]); this node if none.
     async fn pick_node(&self, redis: &crabkit_redis::Client) -> String {
         let me = self.svc.node_id.clone();
-        let Ok(all) = redis.hgetall(NODES).await else { return me };
-        let now = unix_s();
-        let mut best: Option<(i32, i32, String)> = None;
-        for (id, raw) in all {
-            let Ok(node) = pb::Node::decode(raw.as_slice()) else { continue };
-            let Some(s) = node.stats else { continue };
-            if now - s.updated_at > DEAD_AFTER_S || node.state != pb::NodeState::Serving as i32 {
-                continue;
-            }
-            let id = String::from_utf8_lossy(&id).into_owned();
-            let key = (s.num_clients, s.num_rooms);
-            let better = match &best {
-                None => true,
-                Some((c, r, bid)) => key < (*c, *r) || (key == (*c, *r) && id == me && *bid != me),
-            };
-            if better {
-                best = Some((key.0, key.1, id));
-            }
+        let Some(nodes) = self.node_list(redis).await else { return me };
+        let cfg = &self.svc.config;
+        // nodes over their LiveKit limits take no new rooms
+        let nodes: Vec<_> = nodes
+            .into_iter()
+            .filter(|(_, n)| n.stats.as_ref().is_none_or(|s| !crate::limits::node_limits_reached(&cfg.limit, s)))
+            .collect();
+        let picked = choose_node(&nodes, &me, &cfg.region, cfg.crabkit.node_cpu_limit, unix_s(), dead_after_s(self));
+        let Some(id) = picked else { return me };
+        // count the room against the chosen node until its next heartbeat,
+        // so a burst of creations spreads instead of piling onto one node
+        if let Some((_, (_, list))) = self.nodes.cache.borrow_mut().as_mut()
+            && let Some((_, n)) = list.iter_mut().find(|(i, _)| *i == id)
+            && let Some(s) = n.stats.as_mut()
+        {
+            s.num_rooms += 1;
+            s.num_clients += 1;
         }
-        best.map_or(me, |(_, _, id)| id)
+        id
+    }
+
+    /// The `nodes` hash, decoded, reused for [`NODE_CACHE_FOR`]: one
+    /// HGETALL per shard per second instead of one per room created.
+    async fn node_list(&self, redis: &crabkit_redis::Client) -> Option<Vec<(String, pb::Node)>> {
+        if let Some((at, (_, list))) = self.nodes.cache.borrow().as_ref()
+            && at.elapsed() < NODE_CACHE_FOR
+        {
+            return Some(list.clone());
+        }
+        let list = self.svc.keyspace.candidates(redis, &self.svc.config.region).await.ok()?;
+        *self.nodes.cache.borrow_mut() = Some((Instant::now(), (unix_s(), list.clone())));
+        Some(list)
     }
 
     /// Publish room state / ownership changes (from engine events).
     pub fn cluster_event(self: &Rc<Self>, ev: crabkit_rtc::ServiceEvent) {
         let Some(redis) = self.redis.clone() else { return };
         let me = self.svc.node_id.clone();
+        let ks = self.svc.keyspace;
         compio::runtime::spawn(async move {
             match ev {
                 crabkit_rtc::ServiceEvent::RoomUpsert(room) => {
-                    let _ = redis.hset(ROOMS, &room.name, &room.encode_to_vec()).await;
                     // rooms created locally (e.g. single-node path) are ours
-                    let _ = redis.hsetnx(ROOM_NODE, &room.name, me.as_bytes()).await;
+                    let _ = ks.put_room(&redis, &room, &me).await;
                 }
-                crabkit_rtc::ServiceEvent::RoomClosed(name) => {
-                    let _ = redis.hdel(ROOMS, &name).await;
-                    if let Ok(Some(owner)) = redis.hget(ROOM_NODE, &name).await
-                        && owner == me.as_bytes()
-                    {
-                        let _ = redis.hdel(ROOM_NODE, &name).await;
-                    }
+                crabkit_rtc::ServiceEvent::RoomClosed(name) | crabkit_rtc::ServiceEvent::RoomEvicted(name) => {
+                    // atomic: a node that took the room over keeps it
+                    let _ = ks.release_room(&redis, &name, &me).await;
                 }
                 _ => {}
             }
@@ -251,13 +395,7 @@ impl ShardState {
     /// Cluster-wide room listing from the `rooms` hash.
     pub async fn cluster_rooms(&self, names: &[String]) -> Option<Vec<pb::Room>> {
         let redis = self.redis.as_ref()?;
-        let all = redis.hgetall(ROOMS).await.ok()?;
-        Some(
-            all.into_iter()
-                .filter_map(|(_, v)| pb::Room::decode(v.as_slice()).ok())
-                .filter(|r| names.is_empty() || names.contains(&r.name))
-                .collect(),
-        )
+        self.svc.keyspace.rooms(redis, names).await.ok()
     }
 }
 
@@ -437,19 +575,72 @@ pub async fn heartbeat(st: Rc<ShardState>, advertise: String) {
                 history.pop_front();
             }
         }
-        if let Err(e) = redis.hset(NODES, &node.id, &node.encode_to_vec()).await {
-            tracing::warn!("node heartbeat failed: {e}");
+        // the lease outlives a few missed heartbeats; liveness itself is
+        // judged by `updated_at` against `node_dead_after`
+        let lease = st.svc.config.crabkit.node_dead_after.max(Duration::from_secs(10)) * 3;
+        match st.svc.keyspace.heartbeat(&redis, &node, &advertise, lease).await {
+            Ok(()) => {
+                let prev = st.svc.last_heartbeat.swap(unix_s(), std::sync::atomic::Ordering::AcqRel);
+                // other nodes saw no heartbeat for longer than `node_dead_after`
+                // and may have taken rooms over: give those up
+                if prev != 0 && unix_s() - prev > dead_after_s(&st) {
+                    tracing::warn!(gap_s = unix_s() - prev, "heartbeat resumed after a gap; reconciling room ownership");
+                    reconcile_rooms(&st, &redis).await;
+                }
+            }
+            Err(e) => tracing::warn!("node heartbeat failed: {e}"),
         }
-        let _ = redis.hset(ADDRS, &node.id, advertise.as_bytes()).await;
+        // about once a minute (jittered across nodes): forget long-dead nodes
+        if fastrand::u32(..30) == 0
+            && let Err(e) = st.svc.keyspace.prune(&redis, PRUNE_DEAD_AFTER_S).await
+        {
+            tracing::debug!("pruning dead nodes: {e}");
+        }
         compio::time::sleep(ns.stats_update_interval.max(HEARTBEAT_MIN)).await;
     }
 }
 
+/// After this node was cut off: for each local room, keep it if this node
+/// still owns it (re-claiming it if it was released meanwhile), evict it if
+/// another node owns it now. One room has one live copy again.
+async fn reconcile_rooms(st: &Rc<ShardState>, redis: &crabkit_redis::Client) {
+    let me = st.svc.node_id.clone();
+    let ks = st.svc.keyspace;
+    let names: Vec<String> = st.exec_all(|e, _| e.room_names()).await.into_iter().flatten().collect();
+    let mut evicted = 0usize;
+    for name in names {
+        let owner = match ks.room_owner(redis, &name).await {
+            Ok(None) => match ks.claim_room(redis, &name, &me).await {
+                Ok(true) => continue,
+                Ok(false) => ks.room_owner(redis, &name).await.ok().flatten(),
+                Err(_) => return, // Redis gone again: try on the next gap
+            },
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        match owner {
+            Some(id) if id != me => {
+                tracing::warn!(room = %name, owner = %id, "room was taken over while this node was cut off; evicting the local copy");
+                let n = name.clone();
+                if st.exec(st.shard_for(&name), move |e, now| e.evict_room(&n, now)).await == Some(true) {
+                    evicted += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if evicted > 0 {
+        EVICTED_ROOMS.fetch_add(evicted as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Rooms given up by [`reconcile_rooms`] (metric).
+pub static EVICTED_ROOMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Remove this node from the cluster registry (shutdown).
 pub async fn unregister(st: &ShardState) {
     if let Some(redis) = &st.redis {
-        let _ = redis.hdel(NODES, &st.svc.node_id).await;
-        let _ = redis.hdel(ADDRS, &st.svc.node_id).await;
+        let _ = st.svc.keyspace.unregister(redis, &st.svc.node_id, &st.svc.config.region).await;
     }
 }
 
@@ -478,6 +669,9 @@ fn request_head(req: &Request, body_len: Option<usize>) -> Vec<u8> {
         if body_len.is_some() && (k == "content-length" || k == "transfer-encoding" || k == "connection") {
             continue;
         }
+        if k.eq_ignore_ascii_case(FORWARDED) {
+            continue;
+        }
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(v.as_bytes());
@@ -487,7 +681,9 @@ fn request_head(req: &Request, body_len: Option<usize>) -> Vec<u8> {
         out.extend_from_slice(format!("content-length: {n}\r\nconnection: close\r\n").as_bytes());
     }
     out.extend_from_slice(FORWARDED.as_bytes());
-    out.extend_from_slice(b": 1\r\n\r\n");
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(forward_token().as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
     out
 }
 
@@ -527,6 +723,13 @@ async fn splice(from: TcpStream, to: TcpStream) {
 
 /// Forward one HTTP request (Twirp) to the owner and return its response.
 pub async fn proxy_http(req: &Request, stream: TcpStream) -> Response {
+    match compio::time::timeout(PROXY_TIMEOUT, proxy_http_inner(req, stream)).await {
+        Ok(r) => r,
+        Err(_) => Response::text(504, "room node timed out"),
+    }
+}
+
+async fn proxy_http_inner(req: &Request, stream: TcpStream) -> Response {
     let fail = || Response::text(503, "room node unavailable");
     let mut out = request_head(req, Some(req.body.len()));
     out.extend_from_slice(&req.body);
@@ -568,4 +771,49 @@ pub async fn proxy_http(req: &Request, stream: TcpStream) -> Response {
         }
     }
     resp.body(buf[head..].to_vec())
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn node(id: &str, region: &str, clients: i32, cpu: f32, state: pb::NodeState, updated: i64) -> (String, pb::Node) {
+        let stats = pb::NodeStats { num_clients: clients, cpu_load: cpu, updated_at: updated, ..Default::default() };
+        (id.to_owned(), pb::Node { id: id.into(), region: region.into(), state: state as i32, stats: Some(stats), ..Default::default() })
+    }
+
+    #[test]
+    fn skips_dead_draining_and_busy_nodes() {
+        let now = 1000;
+        let nodes = vec![
+            node("dead", "", 0, 0.1, pb::NodeState::Serving, now - 60),
+            node("drain", "", 0, 0.1, pb::NodeState::ShuttingDown, now),
+            node("busy", "", 0, 0.95, pb::NodeState::Serving, now),
+            node("ok", "", 500, 0.5, pb::NodeState::Serving, now),
+        ];
+        for _ in 0..50 {
+            assert_eq!(choose_node(&nodes, "me", "", 0.9, now, 10).as_deref(), Some("ok"));
+        }
+        // every live node over the limit: still place on one rather than fail
+        let all_busy = vec![node("busy", "", 0, 0.95, pb::NodeState::Serving, now)];
+        assert_eq!(choose_node(&all_busy, "me", "", 0.9, now, 10).as_deref(), Some("busy"));
+        assert_eq!(choose_node(&[], "me", "", 0.9, now, 10), None);
+    }
+
+    #[test]
+    fn prefers_own_region_and_spreads_load() {
+        let now = 1000;
+        let nodes = vec![
+            node("eu1", "eu", 10, 0.1, pb::NodeState::Serving, now),
+            node("eu2", "eu", 20, 0.1, pb::NodeState::Serving, now),
+            node("us1", "us", 0, 0.1, pb::NodeState::Serving, now),
+        ];
+        let mut picks = std::collections::HashMap::new();
+        for _ in 0..200 {
+            *picks.entry(choose_node(&nodes, "me", "eu", 0.9, now, 10).unwrap()).or_insert(0) += 1;
+        }
+        assert!(!picks.contains_key("us1"), "{picks:?}");
+        // two choices among two nodes always compares both: the lighter wins
+        assert_eq!(picks.get("eu1"), Some(&200), "{picks:?}");
+    }
 }

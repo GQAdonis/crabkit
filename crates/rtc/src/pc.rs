@@ -36,6 +36,13 @@ impl PcId {
     }
 }
 
+/// Remote addresses learned (from unauthenticated STUN) per connection; the
+/// oldest is evicted past this.
+pub const MAX_REMOTE_ADDRS: usize = 8;
+/// Local ICE ufrags routable per connection (current + previous, so checks
+/// from before an ICE restart still land).
+pub const MAX_UFRAGS: usize = 2;
+
 pub const LABEL_RELIABLE: &str = "_reliable";
 pub const LABEL_LOSSY: &str = "_lossy";
 pub const LABEL_DATA_TRACK: &str = "_data_track";
@@ -88,6 +95,10 @@ pub struct Pc {
     pub channels: Vec<(ChannelId, ChannelKind)>,
     /// remote address learned from ICE (for demux cleanup)
     pub remote_addrs: Vec<SocketAddr>,
+    /// every local ufrag routed to this connection (`ufrag_map` keys)
+    pub ufrags: Vec<String>,
+    /// publisher ssrcs learned on this connection (`ssrc_map` keys)
+    pub ssrcs: Vec<u32>,
     pub negotiation_started: Option<Instant>,
     pub local_candidates: Vec<Candidate>,
     /// m-lines to stop in the next server offer
@@ -158,6 +169,8 @@ impl Pc {
             ice_restart_needed: false,
             channels: Vec::new(),
             remote_addrs: Vec::new(),
+            ufrags: Vec::new(),
+            ssrcs: Vec::new(),
             negotiation_started: None,
             local_candidates: local,
             pending_stops: Vec::new(),

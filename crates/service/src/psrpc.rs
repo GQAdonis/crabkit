@@ -63,7 +63,10 @@ pub async fn start(st: &Rc<ShardState>) {
     let c = &st.svc.config.psrpc.compression;
     let compress =
         crabkit_psrpc::Compress { quality: c.quality, threshold: c.threshold, max_size: c.max_decompressed_size };
-    let bus = Bus::new(redis, Some(&st.svc.node_id), compress);
+    // native layout: services only crabkit nodes speak go over sharded
+    // pub/sub; those LiveKit's egress/ingress/SIP workers use stay classic
+    let sharded = st.svc.keyspace.native().then_some(internal_service as fn(&str) -> bool);
+    let bus = Bus::with_sharding(redis, Some(&st.svc.node_id), compress, sharded);
     *st.bus.borrow_mut() = Some(bus.clone());
     match crabkit_io::server::register(&bus, &io).await {
         Ok(()) => tracing::info!("psrpc: serving IOInfo"),
@@ -72,6 +75,15 @@ pub async fn start(st: &Rc<ShardState>) {
     compio::runtime::spawn(crabkit_io::server::housekeeping(io)).detach();
     crate::agents::cluster::start(st).await;
     crate::nodes::start(st).await;
+}
+
+/// psrpc services between crabkit nodes only (no LiveKit worker or
+/// livekit-server talks them in a native-layout cluster).
+fn internal_service(service: &str) -> bool {
+    matches!(
+        service,
+        "Signal" | "RoomManager" | "Room" | "Participant" | "WHIP" | "WHIPParticipant" | "AgentInternal" | "AgentDispatchInternal"
+    )
 }
 
 /// Create a room and, if this created it, start the room composite egress of
@@ -118,8 +130,8 @@ async fn room_sid(st: &Rc<ShardState>, name: &str) -> Result<String, Error> {
         return Ok(room.sid);
     }
     let redis = st.redis.as_ref().ok_or_else(|| crabkit_io::not_connected("egress"))?;
-    match redis.hget("rooms", name).await.map_err(Error::from)? {
-        Some(b) => pb::Room::decode(b.as_slice()).map(|r| r.sid).map_err(|e| Error::new(Code::Internal, e.to_string())),
+    match st.svc.keyspace.room_info(redis, name).await.map_err(Error::from)? {
+        Some(r) => Ok(r.sid),
         None => Err(room_not_found()),
     }
 }

@@ -41,14 +41,20 @@ impl Engine {
             Req::Subscription(s) => self.on_subscription(pid, s),
             Req::TrackSetting(s) => {
                 let room = self.parts[&pid].room.clone();
-                for sid in &s.track_sids {
+                let mut seen = rustc_hash::FxHashSet::default();
+                for sid in s.track_sids.iter().take(crate::media::MAX_SIDS_PER_REQUEST) {
+                    if !seen.insert(sid.as_str()) {
+                        continue;
+                    }
                     if let Some(k) = self.track_by_sid(&room, sid) {
-                        // the host asks for a keyframe itself when re-enabled
+                        // queued, coalesced; the host asks for a keyframe
+                        // itself when re-enabled
                         self.update_track_settings(pid, k, &s);
                     } else {
                         self.forwarded_track_settings(pid, sid, &s, now);
                     }
                 }
+                self.maybe_flush_track_settings(pid, now);
             }
             Req::Leave(_) => self.close_participant(pid, pb::DisconnectReason::ClientInitiated, true),
             Req::UpdateLayers(_) => {} // deprecated, ignored by LiveKit too
@@ -209,25 +215,25 @@ impl Engine {
     pub(crate) fn on_subscription(&mut self, pid: Pid, s: pb::UpdateSubscription) {
         tracing::debug!(?pid, ?s, "update subscription");
         let room = self.parts[&pid].room.clone();
+        let mut seen = rustc_hash::FxHashSet::default();
         let sids: Vec<String> = s
             .track_sids
             .iter()
+            .chain(s.participant_tracks.iter().flat_map(|pt| pt.track_sids.iter()))
+            .filter(|sid| seen.insert(sid.as_str()))
+            .take(crate::media::MAX_SIDS_PER_REQUEST)
             .cloned()
-            .chain(s.participant_tracks.iter().flat_map(|pt| pt.track_sids.iter().cloned()))
             .collect();
         for sid in sids {
             match self.track_by_sid(&room, &sid) {
                 Some(k) if s.subscribe => self.subscribe(pid, k),
                 Some(k) => self.unsubscribe(pid, k),
                 None if self.forwarded_subscription(pid, &sid, s.subscribe, Instant::now()) => {}
-                None if s.subscribe => {
-                    let p = self.parts.get_mut(&pid).unwrap();
-                    if !p.wanted.contains(&sid) {
-                        p.wanted.push(sid);
-                    }
-                }
+                None if s.subscribe => self.want_track(pid, sid),
                 None => {
-                    self.parts.get_mut(&pid).unwrap().wanted.retain(|w| *w != sid);
+                    if let Some(p) = self.parts.get_mut(&pid) {
+                        p.wanted.remove(&sid);
+                    }
                 }
             }
         }
@@ -236,6 +242,7 @@ impl Engine {
     fn on_update_metadata(&mut self, pid: Pid, u: pb::UpdateParticipantMetadata) {
         let max_meta = self.cfg.limit.max_metadata_size as usize;
         let max_attr = self.cfg.limit.max_attributes_size as usize;
+        let max_name = self.cfg.limit.max_participant_name_length;
         let p = self.parts.get_mut(&pid).unwrap();
         let respond = |p: &crate::state::Participant, reason: pb::request_response::Reason, msg: &str| {
             if reason != pb::request_response::Reason::Ok || p.protocol() > 14 {
@@ -251,9 +258,17 @@ impl Engine {
             respond(p, pb::request_response::Reason::NotAllowed, "does not have permission to update own metadata");
             return;
         }
-        let attr_size: usize = u.attributes.iter().map(|(k, v)| k.len() + v.len()).sum();
-        if (max_meta > 0 && u.metadata.len() > max_meta) || (max_attr > 0 && attr_size > max_attr) {
-            respond(p, pb::request_response::Reason::LimitExceeded, "exceeds limits");
+        // LiveKit checks the attributes as they would be after the update
+        if max_name > 0 && u.name.len() > max_name {
+            respond(p, pb::request_response::Reason::LimitExceeded, "exceeds name length limit");
+            return;
+        }
+        if max_meta > 0 && u.metadata.len() > max_meta {
+            respond(p, pb::request_response::Reason::LimitExceeded, "exceeds metadata size limit");
+            return;
+        }
+        if max_attr > 0 && merged_attributes_size(&p.attributes, &u.attributes) > max_attr {
+            respond(p, pb::request_response::Reason::LimitExceeded, "exceeds attributes size limit");
             return;
         }
         if !u.name.is_empty() {
@@ -271,9 +286,26 @@ impl Engine {
         }
         respond(p, pb::request_response::Reason::Ok, "");
         let (room, identity) = (p.room.clone(), p.identity.clone());
-        self.touch_info(pid);
+        self.touch_info_now(pid);
         self.events.push(ServiceEvent::ClaimsChanged { room, identity });
     }
+}
+
+/// SimulateScenario speaker updates: minimum spacing per participant.
+const SIMULATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// SimulateScenario speaker updates: longest simulated speaking time.
+const SIMULATE_MAX_SECS: u64 = 3600;
+
+/// Size (LiveKit: key + value bytes of non-`lk.` keys) of `current` after
+/// applying `update` (empty value = delete).
+pub(crate) fn merged_attributes_size(
+    current: &std::collections::HashMap<String, String>,
+    update: &std::collections::HashMap<String, String>,
+) -> usize {
+    let size = |k: &str, v: &str| if k.starts_with("lk.") { 0 } else { k.len() + v.len() };
+    let mut total: usize = current.iter().filter(|(k, _)| !update.contains_key(*k)).map(|(k, v)| size(k, v)).sum();
+    total += update.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| size(k, v)).sum::<usize>();
+    total
 }
 
 impl Engine {
@@ -283,11 +315,20 @@ impl Engine {
         let Some(scenario) = sim.scenario else { return };
         match scenario {
             Scenario::SpeakerUpdate(secs) => {
-                let p = &self.parts[&pid];
+                // open to every participant like LiveKit, but each broadcast
+                // reaches the whole room: at most one per participant per
+                // SIMULATE_INTERVAL, one pending "off" per participant
+                let p = self.parts.get_mut(&pid).unwrap();
+                if p.last_simulate.is_some_and(|t| now.saturating_duration_since(t) < SIMULATE_INTERVAL) {
+                    return;
+                }
+                p.last_simulate = Some(now);
                 let sid = p.sid.clone();
                 let room = p.room.clone();
                 self.broadcast_speakers(&room, vec![pb::SpeakerInfo { sid: sid.clone(), level: 0.9, active: true }]);
-                self.simulated_speaker_off.push((now + std::time::Duration::from_secs(secs.max(0) as u64), room, sid));
+                let secs = (secs.max(0) as u64).min(SIMULATE_MAX_SECS);
+                let at = now + std::time::Duration::from_secs(secs);
+                self.simulated_speaker_off.insert((room, sid), at);
             }
             // drop the participant without a leave: the client's resume fails
             // and it performs a full reconnect
@@ -316,10 +357,11 @@ impl Engine {
 
     pub(crate) fn broadcast_speakers(&mut self, room: &str, speakers: Vec<pb::SpeakerInfo>) {
         let Some(r) = self.rooms.get(room) else { return };
+        let msg = crate::SharedSignal::new(Resp::SpeakersChanged(pb::SpeakersChanged { speakers }));
         for pid in &r.participants {
             if let Some(p) = self.parts.get(pid)
                 && p.ready() && p.protocol() > 2 {
-                    p.send(Resp::SpeakersChanged(pb::SpeakersChanged { speakers: speakers.clone() }));
+                    p.send_shared(&msg);
                 }
         }
     }

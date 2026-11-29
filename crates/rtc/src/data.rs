@@ -13,6 +13,48 @@ use crate::pc::{ChannelKind, PcId};
 use crate::state::{ParticipantState, Pid};
 
 const NONCE_WINDOW: Duration = Duration::from_secs(10);
+/// Nonces remembered per room (oldest forgotten first past this).
+const MAX_NONCES: usize = 65_536;
+/// Destination identities + sids one data packet may name; packets naming
+/// more are dropped.
+pub(crate) const MAX_DATA_DESTINATIONS: usize = 1024;
+/// Per-participant data packet budget (token bucket refill rate, bytes/s).
+/// LiveKit has no per-participant data limit; its `limit.bytes_per_sec` is a
+/// node-wide admission limit, so this is a fixed guard against one client
+/// flooding a room.
+pub(crate) const DATA_BYTES_PER_SEC: f64 = 4.0 * 1024.0 * 1024.0;
+/// Token bucket depth (largest burst), bytes.
+pub(crate) const DATA_BURST_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
+
+/// Take `n` bytes from a token bucket `(tokens, last refill)`.
+pub(crate) fn take_tokens(bucket: &mut (f64, Instant), n: usize, now: Instant) -> bool {
+    let elapsed = now.saturating_duration_since(bucket.1).as_secs_f64();
+    bucket.0 = (bucket.0 + elapsed * DATA_BYTES_PER_SEC).min(DATA_BURST_BYTES);
+    bucket.1 = now;
+    let n = n as f64;
+    if bucket.0 >= n {
+        bucket.0 -= n;
+        true
+    } else {
+        false
+    }
+}
+
+/// Remember `nonce` in a room's dedupe window; `false` if already seen.
+pub(crate) fn remember_nonce(room: &mut crate::room::Room, nonce: &Bytes, now: Instant) -> bool {
+    while let Some((t, n)) = room.user_nonces.front() {
+        if now.duration_since(*t) <= NONCE_WINDOW && room.user_nonces.len() < MAX_NONCES {
+            break;
+        }
+        room.nonce_set.remove(n);
+        room.user_nonces.pop_front();
+    }
+    if !room.nonce_set.insert(nonce.clone()) {
+        return false;
+    }
+    room.user_nonces.push_back((now, nonce.clone()));
+    true
+}
 
 impl Engine {
     pub(crate) fn on_channel_data(&mut self, pc_id: PcId, d: ChannelData, now: Instant) {
@@ -21,6 +63,10 @@ impl Engine {
         let kind = pc.channels.iter().find(|(c, _)| *c == d.id).map_or(ChannelKind::Unlabeled, |(_, k)| *k);
         let Some(p) = self.parts.get_mut(&pid) else { return };
         if p.closed || !p.permission.can_publish_data {
+            return;
+        }
+        if !take_tokens(&mut p.data_tokens, d.data.len(), now) {
+            self.data_dropped += 1;
             return;
         }
         let mut dp = match kind {
@@ -79,29 +125,39 @@ impl Engine {
         if !keep_identity {
             dp.participant_identity = identity;
         }
+        #[allow(deprecated)]
+        let n_dest = dp.destination_identities.len()
+            + match &dp.value {
+                Some(Value::User(u)) => u.destination_sids.len(),
+                _ => 0,
+            };
+        if n_dest > MAX_DATA_DESTINATIONS {
+            self.data_dropped += 1;
+            return;
+        }
         // de-duplicate user packets by nonce
         if let Some(Value::User(u)) = &dp.value
-            && !u.nonce.is_empty() {
-                let r = self.rooms.get_mut(&room).unwrap();
-                while r.user_nonces.front().is_some_and(|(t, _)| now.duration_since(*t) > NONCE_WINDOW) {
-                    r.user_nonces.pop_front();
-                }
-                if r.user_nonces.iter().any(|(_, n)| *n == u.nonce) {
-                    return;
-                }
-                r.user_nonces.push_back((now, u.nonce.clone()));
-            }
+            && !u.nonce.is_empty()
+            && let Some(r) = self.rooms.get_mut(&room)
+            && !remember_nonce(r, &u.nonce, now)
+        {
+            return;
+        }
         let mut dest_identities = dp.destination_identities.clone();
-        if let Some(Value::User(u)) = &dp.value {
-            #[allow(deprecated)]
-            for dsid in &u.destination_sids {
-                if let Some(r) = self.rooms.get(&room) {
-                    for o in &r.participants {
-                        if let Some(op) = self.parts.get(o)
-                            && op.sid == *dsid && !dest_identities.contains(&op.identity) {
-                                dest_identities.push(op.identity.clone());
-                            }
-                    }
+        #[allow(deprecated)]
+        if let Some(Value::User(u)) = &dp.value
+            && !u.destination_sids.is_empty()
+            && let Some(r) = self.rooms.get(&room)
+        {
+            // one pass over the room, not one per destination sid
+            let sids: rustc_hash::FxHashSet<&str> = u.destination_sids.iter().map(String::as_str).collect();
+            let mut have: rustc_hash::FxHashSet<String> = dest_identities.iter().cloned().collect();
+            for o in &r.participants {
+                if let Some(op) = self.parts.get(o)
+                    && sids.contains(op.sid.as_str())
+                    && have.insert(op.identity.clone())
+                {
+                    dest_identities.push(op.identity.clone());
                 }
             }
         }
@@ -121,6 +177,7 @@ impl Engine {
         payload: Bytes,
     ) {
         let Some(r) = self.rooms.get(room) else { return };
+        let wanted: rustc_hash::FxHashSet<&str> = dest.iter().map(String::as_str).collect();
         let targets: Vec<Pid> = r
             .participants
             .iter()
@@ -130,7 +187,7 @@ impl Engine {
                 self.parts.get(o).is_some_and(|op| {
                     !op.closed
                         && op.ready()
-                        && (dest.is_empty() || dest.contains(&op.identity))
+                        && (dest.is_empty() || wanted.contains(op.identity.as_str()))
                         && (kind != ChannelKind::Lossy || op.state == ParticipantState::Active)
                 })
             })

@@ -12,7 +12,7 @@ use crabkit_auth::{AccessToken, Verified};
 use crabkit_http::{Conn, Request, Response, ws};
 use crabkit_proto::{self as pb, Message};
 use crabkit_protojson::Style;
-use crabkit_rtc::{JoinError, JoinParams};
+use crabkit_rtc::{JoinError, JoinParams, SignalItem};
 
 use crate::ctx::{Handoff, ShardMsg, ShardState};
 use crabkit_rt::ShardId;
@@ -279,7 +279,7 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
         }
     };
     // cluster: the room may live on another node
-    if st.redis.is_some() && req.header(crate::cluster::FORWARDED).is_none() {
+    if st.redis.is_some() && !crate::cluster::is_forwarded(&req) {
         match st.route_room(&room, may_create).await {
             crate::cluster::Route::Local => {}
             crate::cluster::Route::Remote(owner) => {
@@ -312,7 +312,16 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
                 let _ = conn.write_response(&fail(404, "requested room does not exist"), false).await;
                 return;
             }
+            crate::cluster::Route::Unavailable => {
+                let _ = conn.write_response(&fail(503, "room routing unavailable, retry"), false).await;
+                return;
+            }
         }
+    }
+    // livekit-server: a room whose node is over its limits takes nobody new
+    if st.over_limits() {
+        let _ = conn.write_response(&fail(503, "node has exceeded its configured limit"), false).await;
+        return;
     }
     let target = st.shard_for(&room);
     if target == st.id {
@@ -423,16 +432,13 @@ async fn serve(
                 if Some(i) == split {
                     compio::time::sleep(JOIN_OFFER_ANSWER_DELAY).await;
                 }
-                let res = if json.get() {
-                    match crabkit_protojson::to_vec(&msg, Style::Compact) {
-                        Ok(b) => writer.send_text(String::from_utf8(b).unwrap_or_default()).await,
-                        Err(_) => continue,
-                    }
-                } else {
-                    writer.send_binary(msg.encode_to_vec().into()).await
-                };
-                if res.is_err() {
-                    return;
+                let Some(frame) = signal_frame(&msg, json.get()) else { continue };
+                drop(msg);
+                // a client that stopped reading must not pin this task (and
+                // its queue) forever
+                match compio::time::timeout(SIGNAL_WRITE_TIMEOUT, writer.send(frame)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return,
                 }
             }
         }
@@ -457,8 +463,26 @@ async fn serve(
         })
     };
 
-    // reader
-    while let Some(msg) = reader.next().await {
+    // reader: also ends when the session does (kick, ping timeout, a
+    // duplicate identity taking over), even if the client stays silent
+    let closed = {
+        let queue = joined.signal.clone();
+        async move {
+            while !queue.is_closed() {
+                compio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let mut closed = std::pin::pin!(closed);
+    loop {
+        use futures_util::FutureExt;
+        let next = reader.next().fuse();
+        let mut next = std::pin::pin!(next);
+        let msg = futures_util::select_biased! {
+            m = next => m,
+            _ = (&mut closed).fuse() => None,
+        };
+        let Some(msg) = msg else { break };
         let req = match msg {
             Ok(ws::Message::Binary(b)) => {
                 json_mode.set(false);
@@ -481,9 +505,13 @@ async fn serve(
     st.shard.engine.borrow_mut().signal_closed(joined.pid, &joined.signal, Instant::now());
     st.pump_events();
     joined.signal.close();
-    let _ = writer_task.await;
+    let _ = compio::time::timeout(SIGNAL_WRITE_TIMEOUT, writer_task).await;
     drop(refresher);
 }
+
+/// Longest a single signal message may take to write before the client is
+/// considered gone.
+const SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long after the JoinResponse the answer to an offer carried in the
 /// join request is sent. Clients apply that offer only after handling the
@@ -493,9 +521,25 @@ pub(crate) const JOIN_OFFER_ANSWER_DELAY: Duration = Duration::from_millis(10);
 
 /// Whether a batch about to be written holds the JoinResponse with more
 /// behind it (which then waits [`JOIN_OFFER_ANSWER_DELAY`]).
-pub(crate) fn join_then_more(batch: &[pb::SignalResponse]) -> Option<usize> {
+pub(crate) fn join_then_more(batch: &[SignalItem]) -> Option<usize> {
     let i = batch.iter().position(|m| matches!(m.message, Some(pb::signal_response::Message::Join(_))))?;
     (i + 1 < batch.len()).then_some(i + 1)
+}
+
+/// The WebSocket frame for a queued signal message: protobuf in a binary
+/// frame or, once the client has spoken JSON, protojson in a text frame. A
+/// shared broadcast is encoded once and its bytes reused by every receiver.
+/// `None`: the message has no JSON form (it is skipped).
+pub(crate) fn signal_frame(item: &SignalItem, json: bool) -> Option<ws::Message> {
+    if !json {
+        return Some(ws::Message::Binary(item.proto()));
+    }
+    item.json(|m| {
+        let b = crabkit_protojson::to_vec(m, Style::Compact).ok()?;
+        // non-UTF-8 output goes out as an empty text frame, as it always has
+        Some(if std::str::from_utf8(&b).is_ok() { b } else { Vec::new() })
+    })
+    .map(ws::Message::Text)
 }
 
 /// A room composite egress in the token's room config starts with the room;
@@ -544,4 +588,77 @@ pub fn refresh_token(st: &ShardState, room: &str, identity: &str, signer: Option
     let ttl = Duration::from_secs(remaining).max(MIN_TOKEN_TTL);
     let token = AccessToken::new(api_key, secret.clone()).grants(grants).ttl(ttl).to_jwt();
     engine.send_refresh_token(room, identity, token);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabkit_rtc::SharedSignal;
+    use pb::signal_response::Message as Resp;
+
+    fn broadcasts() -> Vec<Resp> {
+        let info = |i: usize| pb::ParticipantInfo {
+            sid: format!("PA_{i}"),
+            identity: format!("user-{i}"),
+            name: format!("Üser \"{i}\""),
+            metadata: "{\"k\":\"v\"}".into(),
+            attributes: [("a".to_owned(), "b".to_owned())].into(),
+            state: pb::participant_info::State::Active as i32,
+            joined_at_ms: 1_700_000_000_000 + i as i64,
+            version: 3,
+            is_publisher: i.is_multiple_of(2),
+            tracks: vec![pb::TrackInfo { sid: format!("TR_{i}"), muted: true, width: 640, ..Default::default() }],
+            ..Default::default()
+        };
+        vec![
+            Resp::Update(pb::ParticipantUpdate { participants: (0..20).map(info).collect() }),
+            Resp::RoomUpdate(pb::RoomUpdate {
+                room: Some(pb::Room { sid: "RM_x".into(), name: "r".into(), num_participants: 20, ..Default::default() }),
+            }),
+            Resp::SpeakersChanged(pb::SpeakersChanged {
+                speakers: vec![pb::SpeakerInfo { sid: "PA_1".into(), level: 0.5, active: true }],
+            }),
+        ]
+    }
+
+    fn payload(m: ws::Message) -> (bool, bytes::Bytes) {
+        match m {
+            ws::Message::Binary(b) => (false, b),
+            ws::Message::Text(b) => (true, b),
+            _ => panic!("data frame expected"),
+        }
+    }
+
+    /// The frames of a shared broadcast are exactly what each receiver got
+    /// when it encoded its own copy, in both protobuf and JSON sessions.
+    #[test]
+    fn shared_frames_match_per_receiver_encoding() {
+        for m in broadcasts() {
+            let msg = pb::SignalResponse { message: Some(m.clone()) };
+            let shared = SharedSignal::new(m);
+            let receivers: Vec<SignalItem> = (0..3).map(|_| SignalItem::Shared(shared.clone())).collect();
+            let owned = SignalItem::Owned(msg.clone());
+
+            let want_bin = msg.encode_to_vec();
+            let want_text = String::from_utf8(crabkit_protojson::to_vec(&msg, Style::Compact).unwrap()).unwrap();
+            for item in receivers.iter().chain([&owned]) {
+                assert_eq!(payload(signal_frame(item, false).unwrap()), (false, want_bin.clone().into()));
+                assert_eq!(payload(signal_frame(item, true).unwrap()), (true, want_text.clone().into()));
+            }
+            // one encoding per format, reused by every receiver
+            for json in [false, true] {
+                let ptrs: Vec<_> =
+                    receivers.iter().map(|r| payload(signal_frame(r, json).unwrap()).1.as_ptr()).collect();
+                assert!(ptrs.windows(2).all(|w| w[0] == w[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn join_split_sees_shared_items() {
+        let join = SignalItem::Owned(pb::SignalResponse { message: Some(Resp::Join(Default::default())) });
+        let update = || SignalItem::Shared(SharedSignal::new(broadcasts().remove(0)));
+        assert_eq!(join_then_more(&[join, update()]), Some(1));
+        assert_eq!(join_then_more(&[update()]), None);
+    }
 }

@@ -85,3 +85,38 @@ mod tests {
         assert_eq!(snake.empty_timeout, 10);
     }
 }
+
+#[cfg(test)]
+mod fuzz {
+    /// Mutated and random JSON into the signal request decoder (JSON-mode
+    /// WebSocket clients send exactly this).
+    #[test]
+    fn fuzz_signal_json() {
+        let iters = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000usize);
+        let mut rng = fastrand::Rng::new();
+        let seeds: [&[u8]; 4] = [
+            br#"{"offer":{"type":"offer","sdp":"v=0"}}"#,
+            br#"{"subscription":{"trackSids":["TR_a","TR_b"],"subscribe":true}}"#,
+            br#"{"trackSetting":{"trackSids":["TR_a"],"quality":"HIGH","width":640}}"#,
+            br#"{"updateMetadata":{"metadata":"m","attributes":{"a":"b"}},"ping":"123"}"#,
+        ];
+        let alphabet = b"{}[]\":,0123456789.-+eEtrufalsn \\u\"abc";
+        for _ in 0..iters {
+            let mut b = seeds[rng.usize(..seeds.len())].to_vec();
+            for _ in 0..rng.usize(1..8) {
+                match rng.u8(..3) {
+                    0 if !b.is_empty() => {
+                        let i = rng.usize(..b.len());
+                        b[i] = alphabet[rng.usize(..alphabet.len())];
+                    }
+                    1 => {
+                        let i = rng.usize(..=b.len());
+                        b.insert(i, alphabet[rng.usize(..alphabet.len())]);
+                    }
+                    _ => b.truncate(rng.usize(..=b.len())),
+                }
+            }
+            let _ = super::from_slice::<crabkit_proto::SignalRequest>(&b);
+        }
+    }
+}

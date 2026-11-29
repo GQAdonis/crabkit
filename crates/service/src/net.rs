@@ -197,14 +197,35 @@ fn cors(mut r: Response, req: &Request) -> Response {
     r
 }
 
+/// 200 when this node should receive new sessions, 503 with the reason otherwise.
+fn readiness(st: &ShardState) -> Response {
+    use std::sync::atomic::Ordering;
+    let svc = &st.svc;
+    if svc.draining.load(Ordering::Acquire) {
+        return Response::text(503, "draining");
+    }
+    if st.redis.is_some() {
+        let last = svc.last_heartbeat.load(Ordering::Acquire);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if last == 0 {
+            return Response::text(503, "not registered with the cluster yet");
+        }
+        if now - last > svc.config.crabkit.node_dead_after.as_secs() as i64 {
+            return Response::text(503, "cluster heartbeat failing (redis)");
+        }
+    }
+    Response::text(200, "OK")
+}
+
 /// Serve HTTP/1.1 requests on one connection.
 pub async fn serve_http(st: Rc<ShardState>, stream: compio::net::TcpStream, remote: SocketAddr) {
     let prom_port = st.svc.config.prometheus_port;
     let is_metrics_port = prom_port != 0 && stream.local_addr().is_ok_and(|a| a.port() == prom_port);
     let mut conn = Conn::new(stream);
     let max_body = st.svc.config.limit.max_api_request_body_size;
+    let (idle, within) = (st.svc.config.crabkit.http_idle_timeout, st.svc.config.crabkit.http_request_timeout);
     loop {
-        let req = match conn.read_request(max_body).await {
+        let req = match conn.read_request_timed(max_body, idle, within).await {
             Ok(Some(r)) => r,
             Ok(None) | Err(ReadError::Io(_)) => return,
             Err(ReadError::Bad(code)) => {
@@ -243,7 +264,10 @@ pub async fn serve_http(st: Rc<ShardState>, stream: compio::net::TcpStream, remo
             p if !is_metrics_port && (p == crate::whip::PATH || p.starts_with("/whip/v1/")) => {
                 crate::whip::handle(&st, &req, remote).await
             }
-            "" | "/" => Response::text(200, "OK"),
+            "" | "/" | "/healthz" => Response::text(200, "OK"),
+            // readiness (Kubernetes, load balancers): not while draining, nor
+            // while this node cannot reach the cluster
+            "/readyz" => readiness(&st),
             "/metrics" if is_metrics_port => crate::metrics::render(&st).await,
             _ if is_metrics_port => Response::text(404, "404 page not found"),
             p if p.starts_with("/twirp/livekit.RoomService/")
@@ -273,6 +297,10 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
     use compio::BufResult;
     use compio::io::{AsyncReadExt, AsyncWriteExt};
     const MAX_FRAME: usize = 65_535;
+    // ICE consent checks run every few seconds on a live connection; the
+    // first frame must come quickly so unauthenticated sockets don't linger
+    const FIRST_FRAME: std::time::Duration = std::time::Duration::from_secs(5);
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
     let queue = st.shard.engine.borrow_mut().tcp_open(local, remote);
     let writer = {
@@ -294,8 +322,10 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
             }
         })
     };
-    let mut buf: Vec<u8> = Vec::with_capacity(MAX_FRAME + 2);
+    // grown on demand: an idle or hostile connection costs ~2 KiB, not 64
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut pos = 0usize;
+    let mut seen_frame = false;
     loop {
         // hand every complete frame to the engine
         while buf.len() - pos >= 2 {
@@ -305,14 +335,22 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
             }
             let frame = &buf[pos + 2..pos + 2 + len];
             st.shard.engine.borrow_mut().on_tcp_frame(std::time::Instant::now(), local, remote, frame);
+            seen_frame = true;
             pos += 2 + len;
         }
         if pos > 0 {
             buf.drain(..pos);
             pos = 0;
         }
-        buf.reserve(MAX_FRAME + 2 - buf.len().min(MAX_FRAME));
-        let BufResult(res, b) = (&stream).append(std::mem::take(&mut buf)).await;
+        let need = match buf.len() {
+            n if n >= 2 => 2 + u16::from_be_bytes([buf[0], buf[1]]) as usize,
+            _ => 2048,
+        };
+        buf.reserve(need.clamp(2048, MAX_FRAME + 2).saturating_sub(buf.len()));
+        let idle = if seen_frame { IDLE } else { FIRST_FRAME };
+        let Ok(BufResult(res, b)) = compio::time::timeout(idle, (&stream).append(std::mem::take(&mut buf))).await else {
+            break;
+        };
         buf = b;
         match res {
             Ok(0) | Err(_) => break,

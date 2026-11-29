@@ -51,8 +51,18 @@ thread-per-core), [str0m](https://github.com/algesten/str0m) (sans-IO WebRTC) an
 
 ## Quick start
 
-**Requirements:** Linux with io_uring, an x86-64-v3 CPU (AVX2; set in
-`.cargo/config.toml`), and stable Rust with edition 2024 support (1.85+).
+**Requirements:** Linux with io_uring (5.19+ recommended) on x86_64 or
+aarch64. x86_64 builds target x86-64-v3 (AVX2; set in `.cargo/config.toml`).
+
+[Releases](https://github.com/sockudo/crabkit/releases) have executables for
+`x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl):
+
+```sh
+curl -LO https://github.com/sockudo/crabkit/releases/download/<tag>/crabkit-<tag>-x86_64-unknown-linux-musl.tar.gz
+tar xzf crabkit-*.tar.gz && ./crabkit-*/crabkit --dev
+```
+
+To build from source you need stable Rust with edition 2024 support (1.85+):
 
 ```sh
 git clone https://github.com/sockudo/crabkit && cd crabkit
@@ -111,7 +121,23 @@ crabkit:
   fanout_threshold: 16         # local subscribers per room before spreading across cores
   cluster_forwarding: direct   # or psrpc: reach other nodes only through Redis
   advertise_address: ""        # host:port other crabkit nodes forward to (default: bind/node IP + port)
+  # production hardening (defaults shown)
+  max_drain_time: 0s           # SIGTERM drain limit before rooms close (0 = until empty)
+  node_dead_after: 10s         # heartbeat age after which a node's rooms are reassigned
+  node_cpu_limit: 0.9          # new rooms avoid nodes above this CPU load
+  max_connections_per_shard: 0 # 0 = 90% of the fd limit, split across cores
+  max_connections_per_ip: 0    # 0 = unlimited
+  http_idle_timeout: 120s
+  http_request_timeout: 30s
+  cluster_keyspace: livekit    # or native: crabkit-only Redis layout that scales across Redis Cluster shards
 ```
+
+Config files can also be TOML (`livekit.toml`, or a TOML `LIVEKIT_CONFIG`
+body); YAML stays the default.
+
+For running a fleet (container image, Kubernetes, systemd, host tuning,
+health checks, failure behaviour, alerts), see
+[deploy/README.md](deploy/README.md).
 
 As in LiveKit, the server runs full ICE unless `rtc.use_ice_lite: true` is set.
 
@@ -198,7 +224,10 @@ peak RSS.
 - **Webhooks:** signed protojson payloads for room, participant, track,
   egress and ingress events.
 - **Auth:** JWT HS256 and EdDSA tokens with LiveKit grant semantics.
-- **Metrics:** Prometheus on `prometheus_port`.
+- **Metrics:** Prometheus on `prometheus_port`, including connection,
+  webhook, Redis and `process_*` metrics.
+- **Health:** `/healthz` (liveness) and `/readyz` (readiness: 503 while
+  draining or while the cluster heartbeat fails).
 
 <details>
 <summary><b>MoveParticipant and ForwardParticipant</b>: LiveKit Cloud's room-to-room APIs, which open-source livekit-server doesn't implement</summary>

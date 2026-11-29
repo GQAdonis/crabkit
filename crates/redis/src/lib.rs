@@ -8,10 +8,17 @@
 //!   swapped so the next command reaches the new primary.
 //! - **Cluster**: CRC16 hash-slot routing (`{hashtag}` aware), `MOVED`/`ASK`
 //!   redirections, topology refresh on failures, startup discovery with backoff.
+//! - **Sharded pub/sub** (Redis 7+): [`Client::sharded_pubsub`] and
+//!   [`Client::spublish`] use `SSUBSCRIBE`/`SPUBLISH` routed to the primary
+//!   owning each channel's slot, so a message only crosses the shard that owns
+//!   it instead of being broadcast over the whole cluster bus. Outside a
+//!   cluster they fall back to classic `SUBSCRIBE`/`PUBLISH`.
 
 mod cluster;
 mod conn;
 mod pubsub;
+mod sharded;
+mod slot;
 mod value;
 
 use std::cell::RefCell;
@@ -21,12 +28,21 @@ use std::time::Duration;
 pub use cluster::Cluster;
 pub use conn::{Conn, Protocol};
 pub use pubsub::{Message, PubSub};
+pub use slot::hash_slot;
 pub use value::Value;
 
 const SENTINEL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const SENTINEL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const CLUSTER_CONNECT_ATTEMPTS: u32 = 8;
 const CLUSTER_CONNECT_BASE_DELAY: Duration = Duration::from_millis(200);
+
+/// Commands that failed on a connection error or timeout (all clients).
+pub static CONNECTION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pub/sub messages dropped because a receiver fell more than a high-water
+/// mark behind (stalled consumer), across all subscriptions (classic and
+/// sharded).
+pub static PUBSUB_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum Error {
@@ -125,8 +141,29 @@ impl Client {
         PubSub::spawn(target, o.clone())
     }
 
+    /// A sharded pub/sub subscription set and its message stream.
+    ///
+    /// On Redis Cluster every channel is subscribed with `SSUBSCRIBE` on the
+    /// primary owning its hash slot (one connection per such primary); the
+    /// subscription follows slot migrations and failovers. Publish to these
+    /// channels with [`Client::spublish`]. Standalone and Sentinel
+    /// deployments get exactly [`Client::pubsub`] (classic `SUBSCRIBE`).
+    pub fn sharded_pubsub(&self) -> (PubSub, crossfire::AsyncRx<crossfire::mpsc::List<Message>>) {
+        match &*self.inner {
+            Inner::Cluster(c) => sharded::spawn(c.clone(), (*self.opts).clone()),
+            _ => self.pubsub(),
+        }
+    }
+
     pub async fn publish(&self, channel: &str, payload: &[u8]) -> Result<(), Error> {
         self.cmd(&[b"PUBLISH", channel.as_bytes(), payload]).await.map(|_| ())
+    }
+
+    /// Publish to a sharded channel: `SPUBLISH` routed by the channel's slot
+    /// on Redis Cluster, classic `PUBLISH` elsewhere.
+    pub async fn spublish(&self, channel: &str, payload: &[u8]) -> Result<(), Error> {
+        let verb: &[u8] = if matches!(&*self.inner, Inner::Cluster(_)) { b"SPUBLISH" } else { b"PUBLISH" };
+        self.cmd(&[verb, channel.as_bytes(), payload]).await.map(|_| ())
     }
 
     /// `SET key value NX PX ms`; `true` if the key was set.
@@ -225,17 +262,25 @@ impl Client {
     }
 }
 
-/// Ask each sentinel for the current primary; first answer wins.
-pub(crate) async fn resolve_master(opts: &Options) -> Result<String, Error> {
-    use futures_util::FutureExt;
+/// One connection per configured sentinel.
+fn sentinel_conns(opts: &Options) -> Vec<(String, Conn)> {
     let sopts = Options {
         username: opts.sentinel_username.clone(),
         password: opts.sentinel_password.clone(),
         ..Default::default()
     };
+    opts.sentinel_addresses.iter().map(|s| (s.clone(), Conn::spawn(s.clone(), sopts.clone()))).collect()
+}
+
+/// Ask each sentinel for the current primary; first answer wins.
+pub(crate) async fn resolve_master(opts: &Options) -> Result<String, Error> {
+    resolve_master_with(opts, &sentinel_conns(opts)).await
+}
+
+async fn resolve_master_with(opts: &Options, conns: &[(String, Conn)]) -> Result<String, Error> {
+    use futures_util::FutureExt;
     let mut last = Error::Connection("no sentinels configured".into());
-    for s in &opts.sentinel_addresses {
-        let conn = Conn::spawn(s.clone(), sopts.clone());
+    for (s, conn) in conns {
         let args: [&[u8]; 3] = [b"SENTINEL", b"get-master-addr-by-name", opts.sentinel_master_name.as_bytes()];
         let query = conn.cmd(&args).fuse();
         let timeout = compio::time::sleep(SENTINEL_QUERY_TIMEOUT).fuse();
@@ -263,10 +308,16 @@ pub(crate) async fn resolve_master(opts: &Options) -> Result<String, Error> {
 
 /// Re-resolve the primary every second; swap the connection on failover.
 async fn watch_master(state: std::rc::Weak<SentinelState>) {
+    // persistent sentinel connections: re-checking every second over fresh
+    // connections would cost nodes x cores TCP+HELLO handshakes per second
+    let conns = match state.upgrade() {
+        Some(st) => sentinel_conns(&st.opts),
+        None => return,
+    };
     loop {
         compio::time::sleep(SENTINEL_CHECK_INTERVAL).await;
         let Some(st) = state.upgrade() else { return };
-        match resolve_master(&st.opts).await {
+        match resolve_master_with(&st.opts, &conns).await {
             Ok(addr) if addr != st.master.borrow().0 => {
                 tracing::warn!(new_primary = %addr, "redis sentinel primary changed, reconnecting");
                 let conn = Conn::spawn(addr.clone(), st.opts.clone());
@@ -291,9 +342,8 @@ mod tests {
 
     #[test]
     fn keyslots_follow_hashtags() {
-        use redis_protocol::redis_keyslot;
-        assert_eq!(redis_keyslot(b"{user1000}.following"), redis_keyslot(b"{user1000}.followers"));
-        assert_eq!(redis_keyslot(b"123456789"), 12739);
+        assert_eq!(hash_slot(b"{user1000}.following"), hash_slot(b"{user1000}.followers"));
+        assert_eq!(hash_slot(b"123456789"), 12739);
     }
 
     /// Needs a local redis-server on 6379; skipped when unavailable.

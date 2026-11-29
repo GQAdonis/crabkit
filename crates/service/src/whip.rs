@@ -76,7 +76,7 @@ enum Where {
 }
 
 async fn route(st: &Rc<ShardState>, req: &Request, room: &str, create: bool) -> Where {
-    if st.redis.is_none() || req.header(crate::cluster::FORWARDED).is_some() {
+    if st.redis.is_none() || crate::cluster::is_forwarded(req) {
         return Where::Local;
     }
     match st.route_room(room, create).await {
@@ -84,6 +84,7 @@ async fn route(st: &Rc<ShardState>, req: &Request, room: &str, create: bool) -> 
         crate::cluster::Route::Remote(owner) => Where::Done(crate::cluster::proxy_http(req, owner).await),
         crate::cluster::Route::Peer(node) => Where::Peer(node),
         crate::cluster::Route::NotFound => Where::Done(error(404, "requested room does not exist")),
+        crate::cluster::Route::Unavailable => Where::Done(error(503, "room routing unavailable")),
     }
 }
 
@@ -292,7 +293,7 @@ async fn patch(st: &Rc<ShardState>, req: &Request, sid: &str) -> Response {
     match route(st, req, &room, false).await {
         Where::Local => {}
         Where::Done(r) => return r,
-        Where::Peer(_) => return patch_peer(st, &room, &v.grants.identity, sid, &if_match, frag).await,
+        Where::Peer(node) => return patch_peer(st, &room, &v.grants.identity, sid, &if_match, frag, &node).await,
     }
     let (identity, sid) = (v.grants.identity.clone(), sid.to_owned());
     let r = room.clone();
@@ -318,8 +319,16 @@ async fn patch(st: &Rc<ShardState>, req: &Request, sid: &str) -> Response {
 }
 
 /// PATCH for a session on a livekit-server node (`WHIPParticipant`).
-async fn patch_peer(st: &Rc<ShardState>, room: &str, identity: &str, sid: &str, if_match: &str, frag: String) -> Response {
-    let topic = crate::nodes::participant_topic(room, identity);
+async fn patch_peer(
+    st: &Rc<ShardState>,
+    room: &str,
+    identity: &str,
+    sid: &str,
+    if_match: &str,
+    frag: String,
+    node: &str,
+) -> Response {
+    let topic = crate::nodes::participant_topic_on(st, room, identity, node);
     if if_match == "*" {
         let r = rpc::WhipParticipantIceRestartRequest {
             room: room.to_owned(),
@@ -372,14 +381,14 @@ async fn delete(st: &Rc<ShardState>, req: &Request, sid: &str) -> Response {
     match route(st, req, &room, false).await {
         Where::Local => {}
         Where::Done(r) => return r,
-        Where::Peer(_) => {
+        Where::Peer(node) => {
             let r = rpc::WhipParticipantDeleteSessionRequest {
                 room: room.clone(),
                 participant_identity: v.grants.identity.clone(),
                 participant_id: sid.to_owned(),
                 from_sweeper: false,
             };
-            let topic = crate::nodes::participant_topic(&room, &v.grants.identity);
+            let topic = crate::nodes::participant_topic_on(st, &room, &v.grants.identity, &node);
             return match crate::nodes::call::<_, crate::nodes::Empty>(st, "WHIPParticipant", "DeleteSession", topic, &r).await {
                 Ok(_) => Response::new(200),
                 Err(e) => error(404, &e.msg),

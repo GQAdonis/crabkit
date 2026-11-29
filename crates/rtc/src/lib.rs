@@ -27,9 +27,12 @@ pub mod queue;
 mod room;
 mod session;
 mod signal;
+pub mod signal_item;
 mod state;
 pub mod udp;
 pub mod whip;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -38,11 +41,12 @@ use std::time::{Duration, Instant};
 
 pub use api::ApiError;
 pub use engine::{Engine, EngineConfig, EngineStats, MediaSocket, RelaySender, ServiceEvent};
-pub use fanout::Relay;
+pub use fanout::{Lane, Relay};
 pub use forward::MoveSnapshot;
 pub use features::{RpcError, RpcResult};
 pub use agents::{LaunchRequest, TerminateReason};
 pub use session::{JoinError, JoinParams, Joined, PROTOCOL_VERSION, is_dependent, leave_request};
+pub use signal_item::{SharedSignal, SignalItem};
 pub use state::{Pid, SignalQueue};
 
 use compio::BufResult;

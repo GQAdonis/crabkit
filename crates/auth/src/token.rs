@@ -40,6 +40,7 @@ pub enum AuthError {
 }
 
 /// Secret material for one API key.
+#[allow(clippy::large_enum_variant)] // built once per key / event; boxing buys nothing
 #[derive(Clone)]
 pub enum VerificationKey {
     /// v1: shared HMAC secret.
@@ -301,5 +302,37 @@ impl AccessToken {
         out.push('.');
         B64.encode_string(tag.as_ref(), &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    /// Random and mutated tokens: parse and verify must fail cleanly.
+    #[test]
+    fn fuzz_tokens() {
+        let iters = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000usize);
+        let mut rng = fastrand::Rng::new();
+        let key = VerificationKey::secret("secret");
+        let good = AccessToken::new("key", "secret").identity("alice").to_jwt();
+        let alphabet = b"ABCDEFabcdef0123456789-_.=+/{}\":,eyJ";
+        for _ in 0..iters {
+            let mut t = good.clone().into_bytes();
+            match rng.u8(..3) {
+                0 => {
+                    for _ in 0..rng.usize(1..6) {
+                        let i = rng.usize(..t.len());
+                        t[i] = alphabet[rng.usize(..alphabet.len())];
+                    }
+                }
+                1 => t.truncate(rng.usize(..=t.len())),
+                _ => t = (0..rng.usize(..400)).map(|_| alphabet[rng.usize(..alphabet.len())]).collect(),
+            }
+            let s = String::from_utf8_lossy(&t);
+            if let Ok(u) = UnverifiedToken::parse(&s) {
+                let _ = u.verify(&key);
+            }
+        }
     }
 }

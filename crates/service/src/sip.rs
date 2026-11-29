@@ -377,21 +377,23 @@ pub async fn dispatch(st: &Rc<ShardState>, req: &Request, enc: Encoding, v: &Ver
             }
             s::validate_transfer(&mut r).map_err(invalid)?;
             let room = r.room_name.clone();
-            let mut peer = false;
-            if st.redis.is_some() && req.header(crate::cluster::FORWARDED).is_none() {
+            let mut peer: Option<String> = None;
+            if st.redis.is_some() && !crate::cluster::is_forwarded(req) {
                 match st.route_room(&room, false).await {
                     crate::cluster::Route::Local => {}
                     crate::cluster::Route::Remote(owner) => return Ok(crate::cluster::proxy_http(req, owner).await),
-                    crate::cluster::Route::Peer(_) => peer = true,
+                    crate::cluster::Route::Peer(node) => peer = Some(node),
                     crate::cluster::Route::NotFound => return Err(tw("not_found", "participant does not exist")),
+                    crate::cluster::Route::Unavailable => return Err(tw("unavailable", "room routing unavailable")),
                 }
             }
             let identity = r.participant_identity.clone();
             let rm = room.clone();
-            let p = if peer {
-                // the room is on a livekit-server node
+            let p = if let Some(node) = &peer {
+                // the room is on a livekit-server node (or a crabkit node over psrpc)
                 let q = pb::RoomParticipantIdentity { room: rm, identity, ..Default::default() };
-                crate::nodes::call::<_, pb::ParticipantInfo>(st, "Room", "GetParticipant", room.clone(), &q)
+                let topic = crate::nodes::room_topic(st, &room, node);
+                crate::nodes::call::<_, pb::ParticipantInfo>(st, "Room", "GetParticipant", topic, &q)
                     .await
                     .map_err(|_| tw("not_found", "participant does not exist"))?
             } else {

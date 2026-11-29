@@ -1,0 +1,109 @@
+name: release
+
+# Linux executables for x86_64 and aarch64, glibc and static musl.
+# A `v*` tag builds them and publishes a GitHub release; a manual run only
+# builds them (artifacts on the run).
+#
+# crabkit runs on io_uring (Linux 5.19+ recommended), so Linux is the only
+# platform. gnu builds link glibc 2.28+ (Debian 10, RHEL 8, Ubuntu 18.10 and
+# later); musl builds are fully static and run on any distribution.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, zig_target: x86_64-unknown-linux-gnu.2.28, runner: ubuntu-24.04 }
+          - { target: x86_64-unknown-linux-musl, zig_target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, zig_target: aarch64-unknown-linux-gnu.2.28, runner: ubuntu-24.04-arm }
+          - { target: aarch64-unknown-linux-musl, zig_target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install zig and cargo-zigbuild
+        # zig is the C toolchain (aws-lc, mimalloc) for musl and the glibc floor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: Build
+        run: cargo zigbuild --release --locked -p crabkit-server --target ${{ matrix.zig_target }}
+      - name: Smoke test
+        # native runner for each architecture: the binary must start, serve
+        # its health endpoints and shut down on a signal
+        run: |
+          bin=target/${{ matrix.target }}/release/crabkit
+          file "$bin"
+          "$bin" --version
+          "$bin" --dev --threads 1 > smoke.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do curl -sf localhost:7880/healthz >/dev/null && break; sleep 0.1; done
+          curl -sf localhost:7880/healthz
+          kill -INT $pid; sleep 0.5; kill -INT $pid 2>/dev/null || true
+          wait $pid || true
+          cat smoke.log
+      - name: Package
+        run: |
+          name="crabkit-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          [ "$GITHUB_REF_TYPE" = tag ] || name="crabkit-${GITHUB_SHA::8}-${{ matrix.target }}"
+          bin=target/${{ matrix.target }}/release/crabkit
+          mkdir -p "dist/$name"
+          # debug info goes in its own file (linked from the binary)
+          objcopy --only-keep-debug "$bin" "dist/$name.debug"
+          objcopy --strip-debug --strip-unneeded --add-gnu-debuglink="dist/$name.debug" "$bin" "dist/$name/crabkit"
+          cp LICENSE README.md "dist/$name/"
+          cp -r deploy "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          xz -T0 -9 "dist/$name.debug"
+          (cd dist && sha256sum "$name.tar.gz" "$name.debug.xz" > "$name.sha256")
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.debug.xz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cat dist/*.sha256 > dist/SHA256SUMS && rm dist/*.sha256
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes \
+            $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)

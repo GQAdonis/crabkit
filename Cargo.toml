@@ -43,7 +43,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }
 redis-protocol = { version = "6", default-features = false, features = ["std", "resp2", "resp3"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }
 mimalloc = { version = "0.1.52", default-features = false }
 tikv-jemallocator = "0.7"
 snmalloc-rs = "0.7"
@@ -60,6 +60,7 @@ memchr = "2"
 sockudo-ws = { version = "3.1.1", default-features = false, features = ["compio-runtime", "simd", "avx2", "fastrand"] }
 tracing = { version = "0.1.44", features = ["release_max_level_info"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 
 [profile.dev]
 debug = "line-tables-only"

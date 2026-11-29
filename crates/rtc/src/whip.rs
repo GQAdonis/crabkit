@@ -339,7 +339,7 @@ impl Engine {
         let mut answer = None;
         let mut ice_servers = Vec::new();
         for msg in joined.signal.take_all() {
-            match msg.message {
+            match msg.into_message().message {
                 Some(Resp::Answer(a)) => answer = Some(a.sdp),
                 Some(Resp::Join(j)) => ice_servers = j.ice_servers,
                 _ => {}

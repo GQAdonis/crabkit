@@ -26,7 +26,6 @@ use rustc_hash::FxHashSet;
 
 use crate::ctx::ShardState;
 
-pub const PARTICIPANTS_PREFIX: &str = "room_participants:";
 
 /// Per-shard node-service state.
 #[derive(Default)]
@@ -39,6 +38,9 @@ pub struct NodeState {
     topics: RefCell<FxHashSet<String>>,
     /// crabkit node addresses that refused a direct connection, until when
     pub(crate) unreachable: RefCell<rustc_hash::FxHashMap<String, std::time::Instant>>,
+    /// placement: the decoded `nodes` hash and when it was read
+    #[allow(clippy::type_complexity)]
+    pub(crate) cache: RefCell<Option<(std::time::Instant, (i64, Vec<(String, pb::Node)>))>>,
 }
 
 enum StoreOp {
@@ -103,19 +105,18 @@ where
 impl ShardState {
     fn store_op(self: &Rc<Self>, op: StoreOp) {
         let Some(redis) = self.redis.clone() else { return };
+        let ks = self.svc.keyspace;
         let tx = self.nodes.store.get_or_init(|| {
             let (tx, rx) = crossfire::mpsc::unbounded_async::<StoreOp>();
             compio::runtime::spawn(async move {
                 while let Ok(op) = rx.recv().await {
                     let res = match op {
                         StoreOp::Upsert(room, info) => {
-                            redis.hset(&format!("{PARTICIPANTS_PREFIX}{room}"), &info.identity, &info.encode_to_vec()).await
+                            redis.hset(&ks.participants_key(&room), &info.identity, &info.encode_to_vec()).await
                         }
-                        StoreOp::Gone(room, identity) => {
-                            redis.hdel(&format!("{PARTICIPANTS_PREFIX}{room}"), &identity).await
-                        }
+                        StoreOp::Gone(room, identity) => redis.hdel(&ks.participants_key(&room), &identity).await,
                         StoreOp::RoomGone(room) => {
-                            let key = format!("{PARTICIPANTS_PREFIX}{room}");
+                            let key = ks.participants_key(&room);
                             redis.cmd(&[b"DEL", key.as_bytes()]).await.map(|_| ())
                         }
                     };
@@ -133,34 +134,41 @@ impl ShardState {
     /// Cluster bookkeeping for a participant change on this shard.
     pub(crate) fn participant_event(self: &Rc<Self>, ev: crabkit_rtc::ServiceEvent) {
         use crabkit_rtc::ServiceEvent as E;
+        let native = self.svc.keyspace.native();
         match ev {
             E::ParticipantUpsert(room, info) => {
                 let topic = participant_topic(&room, &info.identity);
-                if self.nodes.announced.borrow_mut().insert(format!("p:{topic}")) {
+                // native layout: node-addressed handlers, nothing per participant
+                if !native && self.nodes.announced.borrow_mut().insert(format!("p:{topic}")) {
                     let (r, i) = (room.clone(), info.identity.clone());
                     self.post(ShardId(0), move |st| serve_participant(st, r, i));
                 }
                 self.store_op(StoreOp::Upsert(room, info));
             }
-            E::ParticipantGone { room, identity } => {
+            E::ParticipantGone { room, identity, store } => {
                 let topic = participant_topic(&room, &identity);
                 if self.nodes.announced.borrow_mut().remove(&format!("p:{topic}")) {
                     self.post(ShardId(0), move |st| unserve(st, &format!("p:{topic}")));
                 }
-                self.store_op(StoreOp::Gone(room, identity));
+                if store {
+                    self.store_op(StoreOp::Gone(room, identity));
+                }
             }
             E::RoomUpsert(ref room) => {
-                if self.nodes.announced.borrow_mut().insert(format!("r:{}", room.name)) {
+                if !native && self.nodes.announced.borrow_mut().insert(format!("r:{}", room.name)) {
                     let name = room.name.clone();
                     self.post(ShardId(0), move |st| serve_room(st, name));
                 }
             }
-            E::RoomClosed(ref name) => {
+            E::RoomClosed(ref name) | E::RoomEvicted(ref name) => {
                 if self.nodes.announced.borrow_mut().remove(&format!("r:{name}")) {
                     let key = format!("r:{name}");
                     self.post(ShardId(0), move |st| unserve(st, &key));
                 }
-                self.store_op(StoreOp::RoomGone(name.clone()));
+                // an evicted room's participants are the new owner's now
+                if matches!(ev, E::RoomClosed(_)) {
+                    self.store_op(StoreOp::RoomGone(name.clone()));
+                }
             }
             _ => {}
         }
@@ -236,6 +244,14 @@ fn unserve(st: &Rc<ShardState>, key: &str) {
 
 fn serve_room(st: &Rc<ShardState>, room: String) {
     let key = format!("r:{room}");
+    let hs = room_handlers(st, &room);
+    register_all(st, key, hs);
+}
+
+/// Room-level handlers on `topic`: the room name (livekit layout) or this
+/// node's id (native layout). Every request names its room.
+fn room_handlers(st: &Rc<ShardState>, topic: &str) -> Vec<(Method, Handler)> {
+    let room = topic.to_owned();
     let mut hs: Vec<(Method, Handler)> = Vec::new();
     let r = room.clone();
     let s = st.clone();
@@ -313,7 +329,8 @@ fn serve_room(st: &Rc<ShardState>, room: String) {
                     thread_id: d.thread_id,
                 };
                 let id = if d.id.is_empty() { crabkit_psrpc::new_id("AD_") } else { d.id };
-                on_room(&s, &r, move |e, now| e.create_dispatch_with_id(&req, id, now)).await
+                let name = req.room.clone();
+                on_room(&s, &name, move |e, now| e.create_dispatch_with_id(&req, id, now)).await
             }
         }),
     ));
@@ -323,7 +340,10 @@ fn serve_room(st: &Rc<ShardState>, room: String) {
         method("AgentDispatchInternal", "DeleteDispatch", &room),
         typed(move |req: pb::DeleteAgentDispatchRequest| {
             let (s, r) = (s.clone(), r.clone());
-            async move { on_room(&s, &r, move |e, now| e.delete_dispatch(&req.room, &req.dispatch_id, now)).await }
+            async move {
+                let name = if req.room.is_empty() { r } else { req.room.clone() };
+                on_room(&s, &name, move |e, now| e.delete_dispatch(&req.room, &req.dispatch_id, now)).await
+            }
         }),
     ));
     let s = st.clone();
@@ -333,17 +353,27 @@ fn serve_room(st: &Rc<ShardState>, room: String) {
         typed(move |req: pb::ListAgentDispatchRequest| {
             let (s, r) = (s.clone(), r.clone());
             async move {
-                let agent_dispatches = on_room(&s, &r, move |e, _| e.list_dispatch(&req.room, &req.dispatch_id)).await?;
+                let name = if req.room.is_empty() { r } else { req.room.clone() };
+                let agent_dispatches = on_room(&s, &name, move |e, _| e.list_dispatch(&req.room, &req.dispatch_id)).await?;
                 Ok(pb::ListAgentDispatchResponse { agent_dispatches })
             }
         }),
     ));
-    register_all(st, key, hs);
+    hs
 }
 
 fn serve_participant(st: &Rc<ShardState>, room: String, identity: String) {
     let topic = participant_topic(&room, &identity);
     let key = format!("p:{topic}");
+    let hs = participant_handlers(st, &topic);
+    register_all(st, key, hs);
+}
+
+/// Participant-level handlers on `topic`: `<room>_<identity>` (livekit
+/// layout) or this node's id (native layout). Every request names its room
+/// and participant.
+fn participant_handlers(st: &Rc<ShardState>, topic: &str) -> Vec<(Method, Handler)> {
+    let topic = topic.to_owned();
     let mut hs: Vec<(Method, Handler)> = Vec::new();
     let s = st.clone();
     hs.push((
@@ -469,7 +499,7 @@ fn serve_participant(st: &Rc<ShardState>, room: String, identity: String) {
             }
         }),
     ));
-    register_all(st, key, hs);
+    hs
 }
 
 /// PerformRpc in a room of this node. An RPC to a forwarded participant's
@@ -482,8 +512,15 @@ pub(crate) async fn perform_rpc(st: &Rc<ShardState>, mut req: pb::PerformRpcRequ
         match st.route_room(&req.room, false).await {
             crate::cluster::Route::Local => {}
             crate::cluster::Route::NotFound => return Err(Error::new(Code::NotFound, "room not found")),
-            _ => {
-                let topic = participant_topic(&req.room, &req.destination_identity);
+            crate::cluster::Route::Peer(node) => {
+                let topic = participant_topic_on(st, &req.room, &req.destination_identity, &node);
+                return call(st, "Participant", "PerformRpc", topic, &req).await;
+            }
+            crate::cluster::Route::Unavailable => return Err(Error::new(Code::Unavailable, "room routing unavailable")),
+            crate::cluster::Route::Remote(_) => {
+                // a crabkit owner reached directly: still a psrpc call here
+                let node = st.room_owner_or_claim(&req.room).await.unwrap_or_default();
+                let topic = participant_topic_on(st, &req.room, &req.destination_identity, &node);
                 return call(st, "Participant", "PerformRpc", topic, &req).await;
             }
         }
@@ -564,6 +601,29 @@ pub async fn start(st: &Rc<ShardState>) {
         tracing::error!("psrpc: WHIP registration failed: {e}");
     }
     crate::relay::start(st, &bus).await;
+    if st.svc.keyspace.native() {
+        // native layout: the room, participant and WHIP services of every
+        // room on this node answer on one node-addressed topic each, so the
+        // subscription count does not grow with participants and joins and
+        // leaves cost no SUBSCRIBE/UNSUBSCRIBE round trips
+        let mut hs = room_handlers(st, &node);
+        hs.extend(participant_handlers(st, &node));
+        for (m, h) in hs {
+            if let Err(e) = bus.register(m.clone(), None, h).await {
+                tracing::error!(service = m.service, method = m.method, "psrpc register: {e}");
+            }
+        }
+    }
+}
+
+/// psrpc topic of `room`'s room-level services on its owner `node`.
+pub fn room_topic(st: &ShardState, room: &str, node: &str) -> String {
+    if st.svc.keyspace.native() { node.to_owned() } else { room.to_owned() }
+}
+
+/// psrpc topic of a participant's services on the room's owner `node`.
+pub fn participant_topic_on(st: &ShardState, room: &str, identity: &str, node: &str) -> String {
+    if st.svc.keyspace.native() { node.to_owned() } else { participant_topic(room, identity) }
 }
 
 // ---------------------------------------------------------------- client side
@@ -593,5 +653,5 @@ where
 /// `HasParticipant`; a store failure counts as present).
 pub async fn has_participant(st: &Rc<ShardState>, room: &str, identity: &str) -> bool {
     let Some(redis) = &st.redis else { return true };
-    !matches!(redis.hget(&format!("{PARTICIPANTS_PREFIX}{room}"), identity).await, Ok(None))
+    !matches!(redis.hget(&st.svc.keyspace.participants_key(room), identity).await, Ok(None))
 }

@@ -14,6 +14,15 @@ use crate::room::Room;
 use crate::state::{Participant, ParticipantState, Pid};
 
 pub const PROTOCOL_VERSION: i32 = 16;
+/// LiveKit `subscriberUpdateInterval`: updates about subscriber-only
+/// participants are batched (per room, by identity) and sent at most this
+/// often; publishers' and immediate (metadata/permission) updates go at once.
+pub(crate) const SUBSCRIBER_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// LiveKit `roomUpdateInterval`: participant-count RoomUpdates are sent at
+/// most this often.
+pub(crate) const ROOM_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// LiveKit `room.update_batch_target_size`: ParticipantUpdate chunk size.
+const UPDATE_BATCH_TARGET_SIZE: usize = 128 * 1024;
 pub const PING_INTERVAL_S: i32 = 5;
 pub const PING_TIMEOUT_S: i32 = 15;
 
@@ -70,7 +79,7 @@ impl JoinError {
 pub struct Joined {
     pub pid: Pid,
     pub sid: String,
-    pub signal: LocalQueue<pb::SignalResponse>,
+    pub signal: crate::SignalQueue,
 }
 
 pub fn leave_request(protocol: i32, reason: pb::DisconnectReason, action: pb::leave_request::Action) -> pb::LeaveRequest {
@@ -283,7 +292,7 @@ impl Engine {
                 }
             }
         }
-        let signal = LocalQueue::new();
+        let signal = LocalQueue::signal();
         let p = Participant {
             pid,
             room: params.room.clone(),
@@ -307,6 +316,7 @@ impl Engine {
             joined_at_ms: unix_ms(),
             version: 0,
             info_dirty: false,
+            info_immediate: false,
             is_publisher: false,
             disconnect_reason: 0,
             auto_subscribe: params.auto_subscribe,
@@ -323,7 +333,12 @@ impl Engine {
             pending_backups: Vec::new(),
             published: Vec::new(),
             subscribed: Vec::new(),
-            wanted: Vec::new(),
+            wanted: Default::default(),
+            sub_limited: Vec::new(),
+            settings_pending: Default::default(),
+            settings_applied: None,
+            last_simulate: None,
+            data_tokens: (crate::data::DATA_BURST_BYTES, now),
             last_reliable_seq: 0,
             last_signal: now,
             created: now,
@@ -333,6 +348,7 @@ impl Engine {
             quality_sent: false,
             quality_score: 100.0,
             sub_perm: None,
+            sub_perm_index: None,
             denied: Vec::new(),
             data_tracks: Vec::new(),
             data_subs: Vec::new(),
@@ -347,6 +363,9 @@ impl Engine {
         let room = self.rooms.get_mut(&params.room).expect("room exists");
         room.participants.push(pid);
         room.by_identity.insert(identity, pid);
+        if sub_host == self.shard {
+            room.local_subs += 1;
+        }
         if !dependent {
             room.ever_joined = true;
         }
@@ -376,12 +395,7 @@ impl Engine {
 
         // fast start: existing tracks go into the very first subscriber offer
         if can_subscribe && self.parts[&pid].auto_subscribe {
-            let track_keys: Vec<_> = self
-                .tracks
-                .values()
-                .filter(|t| t.room == params.room && t.publisher != pid)
-                .map(|t| t.key)
-                .collect();
+            let track_keys = self.room_tracks(&params.room, Some(pid));
             for key in track_keys {
                 self.subscribe(pid, key);
             }
@@ -407,7 +421,7 @@ impl Engine {
         let ice_servers = if p.ice_servers.is_empty() { self.cfg.ice_servers.clone() } else { p.ice_servers.clone() };
         // swap the signal sink: the old WebSocket is done
         p.signal.close();
-        let signal = LocalQueue::new();
+        let signal = LocalQueue::signal();
         p.signal = signal.clone();
         p.client = params.client.clone();
         p.last_signal = now;
@@ -533,35 +547,130 @@ impl Engine {
                 self.link_forward_changed(*pid);
             }
         }
-        let mut by_room: rustc_hash::FxHashMap<String, Vec<(Pid, pb::ParticipantInfo, bool)>> =
-            Default::default();
+        let mut by_room: rustc_hash::FxHashMap<String, Vec<pb::ParticipantInfo>> = Default::default();
+        let mut now_list = Vec::new();
         for pid in changed {
             let Some(p) = self.parts.get_mut(&pid) else { continue };
             p.info_dirty = false;
+            let immediate = std::mem::take(&mut p.info_immediate);
             let room = p.room.clone();
             let hidden = p.hidden;
             let info = self.participant_info(pid);
             if self.cfg.participant_store {
                 self.events.push(ServiceEvent::ParticipantUpsert(room.clone(), Box::new(info.clone())));
             }
-            by_room.entry(room).or_default().push((pid, info, hidden));
+            // hidden participants' updates only go to themselves
+            let mut self_sent = false;
+            if !hidden {
+                now_list.clear();
+                self.push_participant_update(&room, info.clone(), immediate, &mut now_list);
+                self_sent = !now_list.is_empty();
+                by_room.entry(room).or_default().append(&mut now_list);
+            }
+            // the participant hears about its own change right away
+            if let Some(p) = self.parts.get(&pid)
+                && !self_sent
+                && p.ready()
+                && !p.closed
+            {
+                p.send(Resp::Update(pb::ParticipantUpdate { participants: vec![info] }));
+            }
         }
         for (room, infos) in by_room {
-            let Some(r) = self.rooms.get(&room) else { continue };
-            for recv in &r.participants {
-                let Some(rp) = self.parts.get(recv) else { continue };
-                if !rp.ready() || rp.closed {
-                    continue;
+            self.send_participant_updates(&room, infos);
+        }
+    }
+
+    /// Route one participant's new info to its room (LiveKit
+    /// `PushAndDequeueUpdates`): a publisher's or an immediate update goes
+    /// out now (into `now`, superseding anything batched for that identity);
+    /// a subscriber-only participant's update is batched by identity.
+    pub(crate) fn push_participant_update(
+        &mut self,
+        room: &str,
+        info: pb::ParticipantInfo,
+        immediate: bool,
+        now: &mut Vec<pb::ParticipantInfo>,
+    ) {
+        let Some(r) = self.rooms.get_mut(room) else { return };
+        if let Some(existing) = r.batched_updates.get(&info.identity) {
+            if existing.sid == info.sid {
+                if info.version < existing.version {
+                    return; // out of order
                 }
-                let list: Vec<_> = infos
-                    .iter()
-                    .filter(|(pid, _, hidden)| !*hidden || pid == recv)
-                    .map(|(_, i, _)| i.clone())
-                    .collect();
-                if !list.is_empty() {
-                    rp.send(Resp::Update(pb::ParticipantUpdate { participants: list }));
-                }
+            } else {
+                // a newer session of the identity: the older one is gone;
+                // send both now to signal the switch
+                let mut old = r.batched_updates.remove(&info.identity).expect("present");
+                old.state = pb::participant_info::State::Disconnected as i32;
+                now.push(old);
+                now.push(info);
+                return;
             }
+        }
+        if immediate || info.is_publisher {
+            r.batched_updates.remove(&info.identity);
+            now.push(info);
+        } else {
+            r.batched_updates.insert(info.identity.clone(), info);
+        }
+    }
+
+    /// Send `infos` to every ready participant of `room`, in chunks of about
+    /// [`UPDATE_BATCH_TARGET_SIZE`] (each chunk is built once and shared by
+    /// every receiver, so it is also encoded once).
+    pub(crate) fn send_participant_updates(&self, room: &str, infos: Vec<pb::ParticipantInfo>) {
+        if infos.is_empty() {
+            return;
+        }
+        let Some(r) = self.rooms.get(room) else { return };
+        let mut chunks: Vec<Vec<pb::ParticipantInfo>> = Vec::new();
+        let mut size = 0;
+        for i in infos {
+            let s = prost::Message::encoded_len(&i);
+            if size + s > UPDATE_BATCH_TARGET_SIZE && chunks.last().is_some_and(|c| !c.is_empty()) {
+                chunks.push(Vec::new());
+                size = 0;
+            }
+            if chunks.is_empty() {
+                chunks.push(Vec::new());
+            }
+            size += s;
+            chunks.last_mut().expect("pushed").push(i);
+        }
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|c| crate::SharedSignal::new(Resp::Update(pb::ParticipantUpdate { participants: c })))
+            .collect();
+        for recv in &r.participants {
+            let Some(rp) = self.parts.get(recv) else { continue };
+            if !rp.ready() || rp.closed {
+                continue;
+            }
+            for c in &chunks {
+                rp.send_shared(c);
+            }
+        }
+    }
+
+    /// Tick: flush batched participant updates (at most every
+    /// [`SUBSCRIBER_UPDATE_INTERVAL`] per room).
+    pub(crate) fn flush_batched_updates(&mut self, now: Instant) {
+        let due: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| {
+                !r.batched_updates.is_empty()
+                    && r.last_batch_flush.is_none_or(|t| now.saturating_duration_since(t) >= SUBSCRIBER_UPDATE_INTERVAL)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for room in due {
+            let Some(r) = self.rooms.get_mut(&room) else { continue };
+            r.last_batch_flush = Some(now);
+            let mut infos: Vec<pb::ParticipantInfo> = r.batched_updates.drain().map(|(_, i)| i).collect();
+            infos.sort_by_key(|i| i.joined_at_ms);
+            self.send_participant_updates(&room, infos);
         }
     }
 
@@ -604,12 +713,14 @@ impl Engine {
     pub(crate) fn send_room_update(&mut self, room: &str) {
         let Some(r) = self.rooms.get_mut(room) else { return };
         r.room_update_pending = false;
+        r.last_room_update = Some(Instant::now());
         let info = r.info.clone();
         self.events.push(ServiceEvent::RoomUpsert(info.clone()));
+        let msg = crate::SharedSignal::new(Resp::RoomUpdate(pb::RoomUpdate { room: Some(info) }));
         for pid in &r.participants {
             if let Some(p) = self.parts.get(pid)
                 && p.ready() {
-                    p.send(Resp::RoomUpdate(pb::RoomUpdate { room: Some(info.clone()) }));
+                    p.send_shared(&msg);
                 }
         }
     }
@@ -636,10 +747,12 @@ impl Engine {
         p.state = ParticipantState::Disconnected;
         p.version += 1;
         let room = p.room.clone();
+        let sim_key = (room.clone(), p.sid.clone());
         let published = std::mem::take(&mut p.published);
         let subscribed: Vec<_> = p.subscribed.clone();
         let (pub_pc, sub_host) = (p.publisher, p.sub_host);
         let now = Instant::now();
+        self.simulated_speaker_off.remove(&sim_key);
 
         for key in published {
             self.unpublish_track(key, false);
@@ -663,25 +776,28 @@ impl Engine {
         self.remove_pc(pub_pc);
 
         let info = self.participant_info(pid);
-        let dependent = self.parts[&pid].dependent;
+        let (dependent, hidden) = (self.parts[&pid].dependent, self.parts[&pid].hidden);
+        let local_sub = sub_host == Some(self.shard);
         if let Some(r) = self.rooms.get_mut(&room) {
             r.participants.retain(|x| *x != pid);
+            if local_sub {
+                r.local_subs = r.local_subs.saturating_sub(1);
+            }
             if r.by_identity.get(&info.identity) == Some(&pid) {
                 r.by_identity.remove(&info.identity);
                 if self.cfg.participant_store {
-                    self.events.push(ServiceEvent::ParticipantGone { room: room.clone(), identity: info.identity.clone() });
+                    self.events.push(ServiceEvent::ParticipantGone { room: room.clone(), identity: info.identity.clone(), store: true });
                 }
             }
             if !dependent {
                 r.last_left = Some(Instant::now());
             }
-            // tell everyone else
-            for other in &r.participants {
-                if let Some(op) = self.parts.get(other)
-                    && op.ready() && !self.parts[&pid].hidden {
-                        op.send(Resp::Update(pb::ParticipantUpdate { participants: vec![info.clone()] }));
-                    }
-            }
+        }
+        // tell everyone else (batched unless a publisher left)
+        if !hidden {
+            let mut list = Vec::new();
+            self.push_participant_update(&room, info.clone(), false, &mut list);
+            self.send_participant_updates(&room, list);
         }
         let room_info = self.rooms.get(&room).map(|r| r.info.clone());
         let ev = if was_active { "participant_left" } else { "participant_connection_aborted" };
@@ -694,6 +810,36 @@ impl Engine {
             self.refresh_active_recording(&room);
         }
         self.refresh_room_counts(&room);
+    }
+
+    /// See [`Engine::evict_room`].
+    pub(crate) fn evict_room_inner(&mut self, name: &str) -> bool {
+        let Some(room) = self.rooms.get_mut(name) else { return false };
+        room.closed = true;
+        let pids = room.participants.clone();
+        let reason = pb::DisconnectReason::StateMismatch;
+        let first_event = self.events.len();
+        for pid in pids {
+            if let Some(p) = self.parts.get(&pid)
+                && !p.closed
+                && p.forward.is_none()
+            {
+                p.send(Resp::Leave(leave_request(p.protocol(), reason, pb::leave_request::Action::Reconnect)));
+            }
+            self.close_participant(pid, reason, false);
+        }
+        for ev in &mut self.events[first_event..] {
+            if let ServiceEvent::ParticipantGone { room, store, .. } = ev
+                && room == name
+            {
+                *store = false;
+            }
+        }
+        if self.rooms.remove(name).is_none() {
+            return false;
+        }
+        self.events.push(ServiceEvent::RoomEvicted(name.to_owned()));
+        true
     }
 
     /// Close a room (DeleteRoom / idle). Remaining participants get a Leave.
@@ -735,7 +881,8 @@ impl Engine {
         for name in to_close {
             self.close_room(&name, pb::DisconnectReason::RoomClosed);
         }
-        // participants whose signal connection went silent and never connected media
+        // participants whose signal connection went silent and never
+        // connected media, or that cannot keep up with their signalling
         let stale: Vec<Pid> = self
             .parts
             .values()
@@ -743,12 +890,19 @@ impl Engine {
                 !p.closed
                     && ((p.state < ParticipantState::Active
                         && now.duration_since(p.created).as_secs() > 60)
-                        || (!p.one_shot && now.duration_since(p.last_signal).as_secs() > (PING_TIMEOUT_S as u64) * 2))
+                        || (!p.one_shot && now.duration_since(p.last_signal).as_secs() > (PING_TIMEOUT_S as u64) * 2)
+                        || p.signal.overflowed())
             })
             .map(|p| p.pid)
             .collect();
         for pid in stale {
-            let reason = if self.parts[&pid].state < ParticipantState::Active {
+            let p = &self.parts[&pid];
+            if p.signal.overflowed() {
+                tracing::info!(sid = %p.sid, identity = %p.identity, "signal queue overflow: closing slow consumer");
+                self.close_participant(pid, pb::DisconnectReason::SignalClose, false);
+                continue;
+            }
+            let reason = if p.state < ParticipantState::Active {
                 pb::DisconnectReason::JoinFailure
             } else {
                 pb::DisconnectReason::SignalClose
@@ -759,17 +913,28 @@ impl Engine {
         self.update_connection_quality(now);
         self.rpc_tick(now);
         self.kick_downtracks(now);
+        self.flush_all_track_settings(now);
         self.dynacast_tick(now);
-        let due: Vec<_> = {
-            let (due, keep) = std::mem::take(&mut self.simulated_speaker_off).into_iter().partition(|(t, _, _)| *t <= now);
-            self.simulated_speaker_off = keep;
-            due
-        };
-        for (_, room, sid) in due {
-            self.broadcast_speakers(&room, vec![pb::SpeakerInfo { sid, level: 0.0, active: false }]);
+        if !self.simulated_speaker_off.is_empty() {
+            let due: Vec<(String, String)> =
+                self.simulated_speaker_off.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+            for key in due {
+                self.simulated_speaker_off.remove(&key);
+                let (room, sid) = key;
+                self.broadcast_speakers(&room, vec![pb::SpeakerInfo { sid, level: 0.0, active: false }]);
+            }
         }
-        let pending: Vec<String> =
-            self.rooms.iter().filter(|(_, r)| r.room_update_pending).map(|(k, _)| k.clone()).collect();
+        self.flush_batched_updates(now);
+        // participant counts: at most every ROOM_UPDATE_INTERVAL per room
+        let pending: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| {
+                r.room_update_pending
+                    && r.last_room_update.is_none_or(|t| now.saturating_duration_since(t) >= ROOM_UPDATE_INTERVAL)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         for r in pending {
             self.send_room_update(&r);
         }
@@ -778,9 +943,15 @@ impl Engine {
 
     /// The signaling WebSocket serving `queue` closed. Ignored if the
     /// participant has since resumed on a new connection.
-    pub fn signal_closed(&mut self, pid: Pid, queue: &LocalQueue<pb::SignalResponse>, now: Instant) {
+    pub fn signal_closed(&mut self, pid: Pid, queue: &crate::SignalQueue, now: Instant) {
         let Some(p) = self.parts.get(&pid) else { return };
         if !p.signal.same(queue) {
+            return;
+        }
+        // a slow consumer is not resumable
+        if queue.overflowed() {
+            self.close_participant(pid, pb::DisconnectReason::SignalClose, false);
+            self.process(now);
             return;
         }
         // keep the session for resume if media is up; otherwise it's gone

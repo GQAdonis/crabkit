@@ -123,3 +123,41 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    /// Random and mutated envelopes, including gzip ones and a gzip bomb
+    /// against the size cap.
+    #[test]
+    fn fuzz_envelopes() {
+        let iters = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000usize);
+        let mut rng = fastrand::Rng::new();
+        let capped = Compress { quality: 0, threshold: 0, max_size: 1 << 16 };
+        let good = encode_raw("livekit.Room", b"hello", "local", &capped);
+        for _ in 0..iters {
+            let mut b = good.clone();
+            for _ in 0..rng.usize(1..6) {
+                if !b.is_empty() {
+                    let i = rng.usize(..b.len());
+                    b[i] = rng.u8(..);
+                }
+            }
+            if rng.bool() {
+                b = (0..rng.usize(..200)).map(|_| rng.u8(..)).collect();
+            }
+            let _ = decode_raw(&b, &capped);
+        }
+        // 64 MiB of zeros gzipped: rejected by the cap, not inflated
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut z, &vec![0u8; 64 << 20]).unwrap();
+        let bomb = Content {
+            type_url: "type.googleapis.com/livekit.Room".into(),
+            value: z.finish().unwrap().into(),
+            compression: Compression::Gzip as i32,
+        }
+        .encode_to_vec();
+        assert!(decode_raw(&bomb, &capped).is_none());
+    }
+}

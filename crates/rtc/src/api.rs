@@ -52,6 +52,22 @@ impl Engine {
         names.len()
     }
 
+    /// Names of the rooms on this engine.
+    pub fn room_names(&self) -> Vec<String> {
+        self.rooms.keys().cloned().collect()
+    }
+
+    /// Give up a room another node owns now (this node was cut off from
+    /// the cluster and the room was reassigned). Participants are told to
+    /// reconnect (`STATE_MISMATCH` + `RECONNECT`, as livekit-server does for
+    /// a session it no longer has), which brings them to the owner. No
+    /// `room_finished`: the room lives on, elsewhere.
+    pub fn evict_room(&mut self, name: &str, now: Instant) -> bool {
+        let found = self.evict_room_inner(name);
+        self.process(now);
+        found
+    }
+
     pub fn delete_room(&mut self, name: &str, now: Instant) -> Result<(), ApiError> {
         if !self.close_room(name, pb::DisconnectReason::RoomDeleted) {
             return Err(ApiError::NotFound("room not found"));
@@ -149,7 +165,7 @@ impl Engine {
                 self.unsubscribe(pid, k);
             }
         }
-        self.touch_info(pid);
+        self.touch_info_now(pid);
         self.events.push(ServiceEvent::ClaimsChanged { room, identity });
         self.process(now);
         Ok(self.participant_info(pid))
