@@ -11,7 +11,10 @@ redis-cli --scan --pattern 'ck:*' | xargs -r redis-cli del >/dev/null
 redis-cli --scan --pattern 'room_participants:*' | xargs -r redis-cli del >/dev/null
 proxy_port=6391
 start_proxy() { socat TCP-LISTEN:$proxy_port,fork,reuseaddr TCP:127.0.0.1:6379 & }
-stop_proxy() { pkill -f "TCP-LISTEN:$proxy_port" || true; }
+# [N]: the pattern must not match the shell running pkill (dash, as /bin/sh
+# on Ubuntu, does not exec its last command, so pkill would kill its parent)
+kill_proxy="pkill -f 'TCP-LISTE[N]:$proxy_port'"
+stop_proxy() { sh -c "$kill_proxy" || true; }
 stop_proxy
 start_proxy
 ks=""; [ "${KEYSPACE:-}" = native ] && ks="cluster_keyspace: native, "
@@ -30,6 +33,6 @@ for p in 7880 7890; do for _ in $(seq 1 50); do curl -s localhost:$p/ >/dev/null
 sleep 2   # first heartbeats
 node() { sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -o 'node=ND_[A-Za-z0-9]*' | head -1 | cut -d= -f2; }
 cd "$here" && SPLIT_URLS="ws://localhost:7880,ws://localhost:7890" SPLIT_NODE_A="$(node "$here/node-a.log")" \
-  SPLIT_DEAD_AFTER=3s SPLIT_CUT="pkill -f 'TCP-LISTEN:$proxy_port'" \
+  SPLIT_DEAD_AFTER=3s SPLIT_CUT="$kill_proxy" \
   SPLIT_HEAL="setsid socat TCP-LISTEN:$proxy_port,fork,reuseaddr TCP:127.0.0.1:6379 >/dev/null 2>&1 < /dev/null &" \
   go test -count=1 -run 'TestSplitBrainHeals' -v ./... "$@"
