@@ -98,7 +98,7 @@ impl<'a> Message<'a> {
             return None;
         }
         let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        if len % 4 != 0 || buf.len() < HEADER_LEN + len {
+        if !len.is_multiple_of(4) || buf.len() < HEADER_LEN + len {
             return None;
         }
         let (method, class) = split_type(u16::from_be_bytes([buf[0], buf[1]]));

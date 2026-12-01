@@ -266,19 +266,24 @@ async fn run_participant(
     let writer = compio::runtime::spawn(async move {
         let mut batch = Vec::with_capacity(16);
         let mut hold_answer = offer_in_join;
+        // the relay hands owned messages to another thread: shared broadcasts
+        // are copied out here (relayed sessions are rare)
+        let owned = |b: &mut Vec<crabkit_rtc::SignalItem>| -> Vec<pb::SignalResponse> {
+            b.drain(..).map(crabkit_rtc::SignalItem::into_message).collect()
+        };
         while queue.drain_into(&mut batch).await {
             // the JoinResponse alone first (see `JOIN_OFFER_ANSWER_DELAY`)
             if std::mem::take(&mut hold_answer)
                 && let Some(split) = crate::rtc::join_then_more(&batch)
             {
-                let rest = batch.split_off(split);
-                if down.send(std::mem::take(&mut batch)).is_err() {
+                let mut rest = batch.split_off(split);
+                if down.send(owned(&mut batch)).is_err() {
                     return;
                 }
                 compio::time::sleep(crate::rtc::JOIN_OFFER_ANSWER_DELAY).await;
-                batch = rest;
+                std::mem::swap(&mut batch, &mut rest);
             }
-            if down.send(std::mem::take(&mut batch)).is_err() {
+            if down.send(owned(&mut batch)).is_err() {
                 return;
             }
         }

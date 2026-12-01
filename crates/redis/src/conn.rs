@@ -19,6 +19,38 @@ use redis_protocol::resp3::decode::complete::decode;
 use crate::value::{Value, is_push};
 use crate::{Error, Options, encode};
 
+/// Deadline for TCP connect plus the HELLO/AUTH/SELECT handshake.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Deadline for one pipelined batch to be written and fully answered. crabkit
+/// issues no blocking commands (BLPOP, XREAD BLOCK, WAIT) on these
+/// connections, so a reply that takes longer means a stalled server or a
+/// half-open connection: fail the batch and reconnect instead of hanging
+/// every caller (room routing, heartbeats) forever.
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const BACKOFF_MIN: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Full-jitter backoff: a random delay in `[d/2, d]`, so a fleet of nodes
+/// that lost Redis together does not reconnect in lockstep.
+pub(crate) fn jitter(d: Duration) -> Duration {
+    let ms = d.as_millis().max(2) as u64;
+    Duration::from_millis(fastrand::u64(ms / 2..=ms))
+}
+
+/// TCP keepalive so a peer that vanished (failover, network partition) is
+/// detected in ~25s even on an idle connection.
+pub(crate) fn set_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let set = |level, opt, v: libc::c_int| unsafe {
+        libc::setsockopt(fd, level, opt, (&v as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t)
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+}
+
 /// One or more encoded commands written back-to-back (no other command can
 /// interleave) and their replies, in order.
 pub(crate) struct Req {
@@ -52,7 +84,16 @@ impl Conn {
     pub async fn raw(&self, cmd: Vec<u8>, n: usize) -> Result<Vec<Value>, Error> {
         let (reply, rx) = crossfire::oneshot::oneshot();
         self.tx.send(Req { cmd, n, reply }).map_err(|_| Error::Connection("connection closed".into()))?;
-        rx.recv_async().await.map_err(|_| Error::Connection("driver gone".into()))?
+        // the driver enforces COMMAND_TIMEOUT per batch; this bounds the wait
+        // for commands queued behind a stuck connect or a full send buffer
+        let r = match compio::time::timeout(CONNECT_TIMEOUT + COMMAND_TIMEOUT, rx.recv_async()).await {
+            Ok(r) => r.map_err(|_| Error::Connection("driver gone".into()))?,
+            Err(_) => Err(Error::Connection("timed out".into())),
+        };
+        if matches!(r, Err(Error::Connection(_))) {
+            crate::CONNECTION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
     }
 
     pub async fn cmd(&self, args: &[&[u8]]) -> Result<Value, Error> {
@@ -99,8 +140,16 @@ async fn request(stream: &TcpStream, buf: &mut Vec<u8>, args: &[&[u8]]) -> Resul
 
 /// Connect and negotiate the protocol.
 pub(crate) async fn connect(address: &str, opts: &Options) -> Result<(TcpStream, Protocol, Vec<u8>), Error> {
+    match compio::time::timeout(CONNECT_TIMEOUT, connect_inner(address, opts)).await {
+        Ok(r) => r,
+        Err(_) => Err(Error::Connection(format!("{address}: connect timed out"))),
+    }
+}
+
+async fn connect_inner(address: &str, opts: &Options) -> Result<(TcpStream, Protocol, Vec<u8>), Error> {
     let stream = TcpStream::connect(address).await.map_err(|e| Error::Connection(format!("{address}: {e}")))?;
     let _ = stream.set_nodelay(true);
+    set_keepalive(&stream);
     let mut buf = Vec::with_capacity(4096);
     let user = if opts.username.is_empty() { "default" } else { opts.username.as_str() };
     let hello = if opts.password.is_empty() {
@@ -134,12 +183,17 @@ pub(crate) async fn connect(address: &str, opts: &Options) -> Result<(TcpStream,
 }
 
 async fn driver(address: String, opts: Options, rx: AsyncRx<List<Req>>) {
-    let mut backoff = Duration::from_millis(100);
+    let mut backoff = BACKOFF_MIN;
     loop {
+        // every handle dropped while we were (re)connecting: stop, instead of
+        // retrying a dead server forever in a task nobody can reach
+        if rx.is_disconnected() && rx.is_empty() {
+            return;
+        }
         match connect(&address, &opts).await {
             Ok((stream, proto, buf)) => {
                 tracing::debug!(%address, ?proto, "redis connected");
-                backoff = Duration::from_millis(100);
+                backoff = BACKOFF_MIN;
                 match serve(&stream, buf, &rx).await {
                     Ok(()) => return, // every handle dropped
                     Err(e) => tracing::warn!(%address, "redis connection lost: {e}"),
@@ -151,8 +205,8 @@ async fn driver(address: String, opts: Options, rx: AsyncRx<List<Req>>) {
                 while let Ok(r) = rx.try_recv() {
                     r.reply.send(Err(e.clone()));
                 }
-                compio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(5));
+                compio::time::sleep(jitter(backoff)).await;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
@@ -178,17 +232,26 @@ async fn serve(stream: &TcpStream, mut inbuf: Vec<u8>, rx: &AsyncRx<List<Req>>) 
             out.extend_from_slice(&r.cmd);
             waiting.push_back((r.n, r.reply));
         }
-        let BufResult(res, o) = s.write_all(std::mem::take(&mut out)).await;
-        out = o;
+        let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
+        let res = match compio::time::timeout_at(deadline, s.write_all(std::mem::take(&mut out))).await {
+            Ok(BufResult(res, o)) => {
+                out = o;
+                res.map_err(|e| Error::Connection(e.to_string()))
+            }
+            Err(_) => Err(Error::Connection("write timed out".into())),
+        };
         if let Err(e) = res {
-            let e = Error::Connection(e.to_string());
             fail(&mut waiting, &e);
             return Err(e);
         }
         while let Some((n, w)) = waiting.pop_front() {
             let mut replies = Vec::with_capacity(n);
             for _ in 0..n {
-                match read_one(stream, &mut inbuf).await {
+                let r = match compio::time::timeout_at(deadline, read_one(stream, &mut inbuf)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(Error::Connection("reply timed out".into())),
+                };
+                match r {
                     Ok(v) => replies.push(v),
                     Err(e) => {
                         w.send(Err(e.clone()));

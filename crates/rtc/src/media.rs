@@ -18,7 +18,18 @@ use crate::pc::PcId;
 use crate::state::{Encoding, PendingTrack, Pid, PublishedTrack, TrackKey, layer_for_rid};
 
 pub(crate) const KEYFRAME_THROTTLE: Duration = Duration::from_millis(500);
+/// LiveKit `cMaxPendingTracks`.
 const MAX_PENDING_TRACKS: usize = 20;
+/// Published + pending media tracks per participant.
+pub(crate) const MAX_TRACKS_PER_PARTICIPANT: usize = 128;
+/// Backup-codec publications awaiting their m-line, per participant.
+const MAX_PENDING_BACKUPS: usize = 16;
+/// UpdateTrackSettings for one participant are applied at most this often;
+/// requests arriving faster are coalesced (latest per track wins) and applied
+/// on the next tick.
+pub(crate) const TRACK_SETTINGS_INTERVAL: Duration = Duration::from_millis(50);
+/// Track sids looked at per UpdateTrackSettings / UpdateSubscription.
+pub(crate) const MAX_SIDS_PER_REQUEST: usize = 1024;
 
 fn str0m_codec(c: str0m::format::Codec) -> (Codec, &'static str) {
     use str0m::format::Codec as C;
@@ -99,17 +110,26 @@ impl Engine {
             reject(p, pb::request_response::Reason::LimitExceeded, "too many pending tracks");
             return;
         }
+        if req.sid.is_empty() && p.published.len() + p.pending_tracks.len() >= MAX_TRACKS_PER_PARTICIPANT {
+            reject(p, pb::request_response::Reason::LimitExceeded, "too many tracks");
+            return;
+        }
         if !req.sid.is_empty() {
             // additional (backup) codec for an already published track
-            let found = p.published.iter().copied().find(|k| self.tracks.get(k).is_some_and(|t| t.info.sid == req.sid));
+            let found = self.track_sids.get(&req.sid).copied().filter(|k| p.published.contains(k));
             match found {
                 Some(key) => {
                     let info = self.tracks[&key].info.clone();
-                    p.pending_backups.push((req.cid.clone(), key));
-                    for c in &req.simulcast_codecs {
-                        if !c.cid.is_empty() {
-                            p.pending_backups.push((c.cid.clone(), key));
+                    let cids = std::iter::once(&req.cid).chain(req.simulcast_codecs.iter().map(|c| &c.cid));
+                    for cid in cids {
+                        if cid.is_empty() || p.pending_backups.iter().any(|(c, k)| c == cid && *k == key) {
+                            continue;
                         }
+                        if p.pending_backups.len() >= MAX_PENDING_BACKUPS {
+                            reject(p, pb::request_response::Reason::LimitExceeded, "too many pending tracks");
+                            return;
+                        }
+                        p.pending_backups.push((cid.clone(), key));
                     }
                     p.send(Resp::TrackPublished(pb::TrackPublishedResponse { cid: req.cid.clone(), track: Some(info) }));
                     self.match_unbound_media(pid);
@@ -393,9 +413,11 @@ impl Engine {
             codec,
             pt_codecs,
             encodings: Vec::new(),
-            subscribers: Vec::new(),
+            subscribers: Default::default(),
             fan_shards: Vec::new(),
             sub_states: Default::default(),
+            layer_counts: Vec::new(),
+            ssrc_keys: Vec::new(),
             remote_subs: Vec::new(),
             link_subs: Vec::new(),
             proxy: None,
@@ -406,7 +428,7 @@ impl Engine {
             dynacast_downgrade_at: None,
         };
         let track_info = track.info.clone();
-        self.tracks.insert(key, track);
+        self.insert_track(track);
         self.touch_info(pid);
         if !was_publisher {
             self.refresh_room_counts(&room);
@@ -444,10 +466,11 @@ impl Engine {
             self.unsubscribe(sub, key);
         }
         self.drop_remote_subs(key, Instant::now());
-        let Some(track) = self.tracks.remove(&key) else { return };
+        let Some(track) = self.remove_track(key) else { return };
         let pid = track.publisher;
         if let Some(p) = self.parts.get_mut(&pid) {
             p.published.retain(|k| *k != key);
+            p.pending_backups.retain(|(_, k)| *k != key);
             if notify_publisher {
                 if p.protocol() > 6 {
                     p.send(Resp::TrackUnpublished(pb::TrackUnpublishedResponse { track_sid: track.info.sid.clone() }));
@@ -468,7 +491,39 @@ impl Engine {
             });
             self.touch_info(pid);
         }
-        self.ssrc_map.retain(|_, (k, _, _)| *k != key);
+        for (pc, ssrc) in &track.ssrc_keys {
+            if self.ssrc_map.get(&(*pc, *ssrc)).is_some_and(|(k, _, _)| *k == key) {
+                self.ssrc_map.remove(&(*pc, *ssrc));
+            }
+        }
+    }
+
+    /// Add a track to the shard (and the sid index).
+    pub(crate) fn insert_track(&mut self, track: PublishedTrack) {
+        self.track_sids.insert(track.info.sid.clone(), track.key);
+        self.tracks.insert(track.key, track);
+    }
+
+    /// Remove a track from the shard (and the sid index).
+    pub(crate) fn remove_track(&mut self, key: TrackKey) -> Option<PublishedTrack> {
+        let t = self.tracks.remove(&key)?;
+        if self.track_sids.get(&t.info.sid) == Some(&key) {
+            self.track_sids.remove(&t.info.sid);
+        }
+        Some(t)
+    }
+
+    /// Tracks currently published in `room` (except `except`'s), via the
+    /// room's participants rather than every track on the shard.
+    pub(crate) fn room_tracks(&self, room: &str, except: Option<Pid>) -> Vec<TrackKey> {
+        let Some(r) = self.rooms.get(room) else { return Vec::new() };
+        r.participants
+            .iter()
+            .filter(|p| Some(**p) != except)
+            .filter_map(|p| self.parts.get(p))
+            .flat_map(|p| p.published.iter().copied())
+            .filter(|k| self.tracks.get(k).is_some_and(|t| t.room == room))
+            .collect()
     }
 
     // -------------------------------------------------------------- subscribe
@@ -483,6 +538,14 @@ impl Engine {
             return;
         }
         let Some(host) = p.sub_host else { return };
+        if !self.has_subscription_capacity(sub, track.kind) {
+            // LiveKit: held back until a subscription of that kind ends
+            let p = self.parts.get_mut(&sub).unwrap();
+            if !p.sub_limited.contains(&key) {
+                p.sub_limited.push(key);
+            }
+            return;
+        }
         if !self.may_subscribe(sub, key) {
             if let Some(p) = self.parts.get_mut(&sub)
                 && !p.denied.contains(&key) {
@@ -509,11 +572,12 @@ impl Engine {
         let track_ref = self.track_ref(key);
         let p = self.parts.get_mut(&sub).unwrap();
         p.subscribed.push(key);
-        p.wanted.retain(|s| *s != sid);
+        p.wanted.remove(&sid);
+        p.sub_limited.retain(|k| *k != key);
         let track = self.tracks.get_mut(&key).unwrap();
-        track.subscribers.push(sub);
+        track.subscribers.insert(sub);
         track.add_fan_shard(host);
-        track.sub_states.insert(sub_id, DownState { codec: None, desired_max, disabled: false });
+        track.set_sub_state(sub_id, DownState { codec: None, desired_max, disabled: false });
         let now = Instant::now();
         // a proxy track subscribes at its source before reporting what it needs
         self.proxy_subscribers_changed(key);
@@ -534,13 +598,17 @@ impl Engine {
 
     pub(crate) fn unsubscribe(&mut self, sub: Pid, key: TrackKey) {
         let Some(p) = self.parts.get_mut(&sub) else { return };
+        p.sub_limited.retain(|k| *k != key);
         let Some(i) = p.subscribed.iter().position(|k| *k == key) else { return };
         p.subscribed.swap_remove(i);
+        p.settings_pending.remove(&key);
         let host = p.sub_host;
         let sub_id = self.sub_id(sub);
+        let mut kind = None;
         if let Some(t) = self.tracks.get_mut(&key) {
-            t.subscribers.retain(|s| *s != sub);
-            t.sub_states.remove(&sub_id);
+            kind = Some(t.kind);
+            t.subscribers.remove(&sub);
+            t.remove_sub_state(&sub_id);
             if let Some(h) = host {
                 t.remove_fan_shard(h);
             }
@@ -552,6 +620,40 @@ impl Engine {
         }
         self.proxy_subscribers_changed(key);
         self.update_dynacast(key, now);
+        if let Some(kind) = kind {
+            self.retry_limited(sub, kind);
+        }
+    }
+
+    /// `limit.subscription_limit_{video,audio}` (LiveKit semantics: 0 = no
+    /// limit; over the limit a subscription waits for a free slot).
+    fn has_subscription_capacity(&self, sub: Pid, kind: MediaKind) -> bool {
+        let limit = match kind {
+            MediaKind::Video => self.cfg.limit.subscription_limit_video,
+            MediaKind::Audio => self.cfg.limit.subscription_limit_audio,
+        };
+        if limit <= 0 {
+            return true;
+        }
+        let Some(p) = self.parts.get(&sub) else { return false };
+        let n = p.subscribed.iter().filter(|k| self.tracks.get(k).is_some_and(|t| t.kind == kind)).count();
+        n < limit as usize
+    }
+
+    /// A subscription of `kind` ended: subscribe the next one held back by
+    /// the subscription limit.
+    fn retry_limited(&mut self, sub: Pid, kind: MediaKind) {
+        let Some(p) = self.parts.get_mut(&sub) else { return };
+        if p.closed || p.sub_limited.is_empty() {
+            return;
+        }
+        let tracks = &self.tracks;
+        p.sub_limited.retain(|k| tracks.contains_key(k));
+        let next = p.sub_limited.iter().copied().find(|k| tracks.get(k).is_some_and(|t| t.kind == kind));
+        if let Some(k) = next {
+            p.sub_limited.retain(|x| *x != k);
+            self.subscribe(sub, k);
+        }
     }
 
     /// Subscriptions that were requested by sid before the track existed.
@@ -561,28 +663,32 @@ impl Engine {
             return;
         }
         let room = p.room.clone();
-        let wanted = p.wanted.clone();
-        let keys: Vec<TrackKey> = self
-            .tracks
-            .values()
-            .filter(|t| t.room == room && wanted.contains(&t.info.sid))
-            .map(|t| t.key)
-            .collect();
+        let keys: Vec<TrackKey> = p.wanted.iter().filter_map(|sid| self.track_by_sid(&room, sid)).collect();
         for k in keys {
             self.subscribe(pid, k);
         }
     }
 
-    pub(crate) fn track_by_sid(&self, room: &str, sid: &str) -> Option<TrackKey> {
-        self.tracks.values().find(|t| t.room == room && t.info.sid == sid).map(|t| t.key)
+    /// Remember a subscription to a track that does not exist (yet).
+    pub(crate) fn want_track(&mut self, pid: Pid, sid: String) {
+        let Some(p) = self.parts.get_mut(&pid) else { return };
+        if p.wanted.len() < crate::state::MAX_WANTED || p.wanted.contains(&sid) {
+            p.wanted.insert(sid);
+        }
     }
 
-    /// Apply `UpdateTrackSettings` to one downtrack.
+    pub(crate) fn track_by_sid(&self, room: &str, sid: &str) -> Option<TrackKey> {
+        let key = *self.track_sids.get(sid)?;
+        self.tracks.get(&key).filter(|t| t.room == room).map(|t| t.key)
+    }
+
+    /// Queue `UpdateTrackSettings` for one downtrack (latest per track wins);
+    /// [`Engine::flush_track_settings`] applies them.
     pub(crate) fn update_track_settings(&mut self, sub: Pid, key: TrackKey, s: &pb::UpdateTrackSettings) {
         let Some(track) = self.tracks.get(&key) else { return };
-        let Some(host) = self.parts.get(&sub).filter(|p| p.subscribed.contains(&key)).and_then(|p| p.sub_host) else {
+        if !self.parts.get(&sub).is_some_and(|p| p.subscribed.contains(&key) && p.sub_host.is_some()) {
             return;
-        };
+        }
         let desired_max = if track.kind == MediaKind::Video {
             let dims: Vec<(u32, u32)> = track.info.layers.iter().map(|l| (l.width, l.height)).collect();
             if s.width > 0 && !dims.is_empty() {
@@ -593,8 +699,49 @@ impl Engine {
         } else {
             None
         };
-        let msg = Relay::Settings { sub: self.sub_id(sub), track: self.track_ref(key), disabled: s.disabled, desired_max };
-        self.relay(host, msg, Instant::now());
+        let p = self.parts.get_mut(&sub).unwrap();
+        if p.settings_pending.is_empty() {
+            self.settings_dirty.push(sub);
+        }
+        p.settings_pending.insert(key, (s.disabled, desired_max));
+    }
+
+    /// Apply `sub`'s queued track settings now if it has not had any applied
+    /// within [`TRACK_SETTINGS_INTERVAL`] (else the next tick does).
+    pub(crate) fn maybe_flush_track_settings(&mut self, sub: Pid, now: Instant) {
+        let due = self
+            .parts
+            .get(&sub)
+            .is_some_and(|p| p.settings_applied.is_none_or(|t| now.saturating_duration_since(t) >= TRACK_SETTINGS_INTERVAL));
+        if due {
+            self.flush_track_settings(sub, now);
+        }
+    }
+
+    /// Send `sub`'s queued track settings to its subscriber session host.
+    pub(crate) fn flush_track_settings(&mut self, sub: Pid, now: Instant) {
+        let Some(p) = self.parts.get_mut(&sub) else { return };
+        if p.settings_pending.is_empty() {
+            return;
+        }
+        p.settings_applied = Some(now);
+        let pending = std::mem::take(&mut p.settings_pending);
+        let Some(host) = p.sub_host else { return };
+        let sub_id = self.sub_id(sub);
+        for (key, (disabled, desired_max)) in pending {
+            if !self.parts.get(&sub).is_some_and(|p| p.subscribed.contains(&key)) {
+                continue;
+            }
+            let msg = Relay::Settings { sub: sub_id, track: self.track_ref(key), disabled, desired_max };
+            self.relay(host, msg, now);
+        }
+    }
+
+    /// Tick: apply every coalesced UpdateTrackSettings.
+    pub(crate) fn flush_all_track_settings(&mut self, now: Instant) {
+        for sub in std::mem::take(&mut self.settings_dirty) {
+            self.flush_track_settings(sub, now);
+        }
     }
 
     // ------------------------------------------------------------- forwarding
@@ -639,7 +786,14 @@ impl Engine {
         if !track.encodings.iter().any(|e| e.ssrc == ssrc) {
             track.encodings.push(Encoding { ssrc, layer, codec, last_keyframe_request: None });
         }
-        self.ssrc_map.insert((pc_id, *ssrc), (key, layer, codec));
+        if !track.ssrc_keys.contains(&(pc_id, *ssrc)) {
+            track.ssrc_keys.push((pc_id, *ssrc));
+        }
+        if self.ssrc_map.insert((pc_id, *ssrc), (key, layer, codec)).is_none()
+            && let Some(pc) = self.pcs.get_mut(&pc_id)
+        {
+            pc.ssrcs.push(*ssrc);
+        }
         tracing::debug!(track = %track.info.sid, %mid, ?rid, layer, ?codec, "new encoding");
         // newly seen layer is available to every subscriber of that codec
         self.broadcast_layer(key, codec, layer, true, now);
@@ -672,9 +826,7 @@ impl Engine {
                 c.mime_type = mime.to_owned();
             }
         }
-        for st in t.sub_states.values_mut() {
-            st.codec = None;
-        }
+        t.reset_sub_codecs();
         t.dynacast_sent.clear();
         let codecs = t.codecs.clone();
         let shards: Vec<u16> = t.fan_shards.iter().map(|(s, _)| *s).collect();
@@ -752,7 +904,8 @@ impl Engine {
         if !track.link_subs.is_empty() {
             self.link_packet(track, &relay);
         }
-        // remote shards first so they work in parallel with our local fan-out
+        // remote shards get the packet in the outbox, flushed (batched per
+        // destination) once at the end of this processing step
         let shards: smallvec_lite::Shards = track.fan_shards.iter().map(|(s, _)| *s).collect();
         let mut local = false;
         for s in shards.iter() {
@@ -761,9 +914,6 @@ impl Engine {
             } else {
                 self.outbox.push((s, Relay::Packet { track: track_ref, pkt: relay.clone() }));
             }
-        }
-        if !self.outbox.is_empty() {
-            self.flush_outbox();
         }
         if local {
             self.fan_out(track_ref, &relay, now);
@@ -867,10 +1017,11 @@ impl Engine {
                 continue;
             }
             self.forward_speakers(&pids, &changed, now);
+            let msg = crate::SharedSignal::new(Resp::SpeakersChanged(pb::SpeakersChanged { speakers: changed }));
             for pid in &pids {
                 if let Some(p) = self.parts.get(pid)
                     && p.ready() && p.protocol() > 2 {
-                        p.send(Resp::SpeakersChanged(pb::SpeakersChanged { speakers: changed.clone() }));
+                        p.send_shared(&msg);
                     }
             }
         }

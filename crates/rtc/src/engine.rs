@@ -49,10 +49,14 @@ pub struct EngineConfig {
     pub allow_pause: bool,
 }
 
-/// Sends a batch of relay messages to another shard.
-pub type RelaySender = Box<dyn Fn(u16, Vec<crate::fanout::Relay>)>;
+/// Sends a batch of relay messages to another shard on the given lane:
+/// [`Lane::Control`](crate::fanout::Lane) must be delivered reliably,
+/// [`Lane::Media`](crate::fanout::Lane) may be dropped when the destination
+/// is behind (`try_send`). Returns `false` if the batch was dropped.
+pub type RelaySender = Box<dyn Fn(u16, Vec<crate::fanout::Relay>, crate::fanout::Lane) -> bool>;
 
 /// Something the service layer must act on (webhooks, token refresh, ...).
+#[allow(clippy::large_enum_variant)] // built once per key / event; boxing buys nothing
 #[derive(Debug)]
 pub enum ServiceEvent {
     Webhook(pb::WebhookEvent),
@@ -70,8 +74,12 @@ pub enum ServiceEvent {
     StartEgress(Box<crabkit_proto::rpc::StartEgressRequest>),
     /// a participant's public state changed (`room_participants:<room>`)
     ParticipantUpsert(String, Box<pb::ParticipantInfo>),
-    /// a participant left its room
-    ParticipantGone { room: String, identity: String },
+    /// a participant left its room (`store`: drop it from
+    /// `room_participants:<room>`; not when the room was evicted, since the
+    /// owner's entries live there)
+    ParticipantGone { room: String, identity: String, store: bool },
+    /// room given up to the node that took it over (see `Engine::evict_room`)
+    RoomEvicted(String),
     /// a forward link ended here: close its connection
     LinkClose(crate::link::LinkId),
 }
@@ -89,6 +97,9 @@ pub struct Engine {
     pub(crate) parts: FxHashMap<Pid, Participant>,
     pub(crate) pcs: FxHashMap<PcId, Pc>,
     pub(crate) tracks: FxHashMap<TrackKey, PublishedTrack>,
+    /// track sid → key (every entry of `tracks`; maintained by
+    /// `insert_track` / `remove_track`)
+    pub(crate) track_sids: FxHashMap<String, TrackKey>,
     pub(crate) data_tracks: FxHashMap<String, crate::datatrack::DataTrack>,
     /// (publisher pc, ssrc) → (track, layer, codec)
     pub(crate) ssrc_map: FxHashMap<(PcId, u32), (TrackKey, u8, crabkit_sfu::Codec)>,
@@ -106,9 +117,11 @@ pub struct Engine {
     pub armed_deadline: Option<Instant>,
     /// participants whose ParticipantInfo changed and must be broadcast
     pub(crate) info_changed: Vec<Pid>,
+    /// participants with coalesced UpdateTrackSettings waiting for the tick
+    pub(crate) settings_dirty: Vec<Pid>,
     pub(crate) started: Instant,
-    /// simulated speaker updates to turn off: (when, room, sid)
-    pub(crate) simulated_speaker_off: Vec<(Instant, String, String)>,
+    /// simulated speaker updates to turn off: (room, sid) → when (one per participant)
+    pub(crate) simulated_speaker_off: FxHashMap<(String, String), Instant>,
     /// (room, identity) → until when rejoins are forced through TURN/TLS
     pub(crate) tls_fallback: FxHashMap<(String, String), Instant>,
     /// WHIP sessions ended by `DELETE` (no close notification to ingress)
@@ -136,6 +149,13 @@ pub struct Engine {
     pub(crate) neg_queue: Vec<PcId>,
     pub(crate) rx_packets: u64,
     pub(crate) rx_bytes: u64,
+    /// media-lane batches / messages the mesh refused (destination behind)
+    pub(crate) relay_dropped_batches: u64,
+    pub(crate) relay_dropped_msgs: u64,
+    /// ICE-TCP frames dropped because the connection's queue was full
+    pub(crate) tcp_dropped: u64,
+    /// client data packets dropped (rate limit / too many destinations)
+    pub(crate) data_dropped: u64,
     /// ICE-TCP: (local advertised, remote) → outgoing frame queue
     tcp_conns: FxHashMap<(SocketAddr, SocketAddr), crate::queue::LocalQueue<Vec<u8>>>,
     tcp_addr_map: FxHashMap<(SocketAddr, SocketAddr), PcId>,
@@ -156,6 +176,7 @@ impl Engine {
             parts: FxHashMap::default(),
             pcs: FxHashMap::default(),
             tracks: FxHashMap::default(),
+            track_sids: FxHashMap::default(),
             data_tracks: FxHashMap::default(),
             ssrc_map: FxHashMap::default(),
             addr_map: FxHashMap::default(),
@@ -169,8 +190,9 @@ impl Engine {
             timer_notify: Rc::new(Notify::default()),
             armed_deadline: None,
             info_changed: Vec::new(),
+            settings_dirty: Vec::new(),
             started: Instant::now(),
-            simulated_speaker_off: Vec::new(),
+            simulated_speaker_off: FxHashMap::default(),
             tls_fallback: FxHashMap::default(),
             whip_deleted: Default::default(),
             forwards: Default::default(),
@@ -187,6 +209,10 @@ impl Engine {
             neg_queue: Vec::new(),
             rx_packets: 0,
             rx_bytes: 0,
+            relay_dropped_batches: 0,
+            relay_dropped_msgs: 0,
+            tcp_dropped: 0,
+            data_dropped: 0,
             tcp_conns: FxHashMap::default(),
             tcp_addr_map: FxHashMap::default(),
             last_quality: Instant::now(),
@@ -211,11 +237,7 @@ impl Engine {
 
     /// Where to host a new subscriber session for `room`.
     pub(crate) fn place_sub(&self, room: &str) -> u16 {
-        let local = self
-            .rooms
-            .get(room)
-            .map(|r| r.participants.iter().filter(|p| self.parts.get(p).is_some_and(|p| p.sub_host == Some(self.shard))).count())
-            .unwrap_or(0);
+        let local = self.rooms.get(room).map_or(0, |r| r.local_subs);
         let host = if self.load.len() <= 1 || local < self.cfg.fanout_threshold {
             self.shard
         } else {
@@ -251,24 +273,51 @@ impl Engine {
         id
     }
 
-    pub(crate) fn add_pc(&mut self, id: PcId, pc: Pc) {
+    pub(crate) fn add_pc(&mut self, id: PcId, mut pc: Pc) {
         self.ufrag_map.insert(pc.ufrag.clone(), id);
+        pc.ufrags = vec![pc.ufrag.clone()];
         self.timers.push(Reverse((pc.next_timeout, id)));
         self.pcs.insert(id, pc);
         self.mark_dirty(id);
     }
 
+    /// Remove a connection and every demux entry pointing at it (by the keys
+    /// it recorded: no scan of the shard-wide maps).
     pub(crate) fn remove_pc(&mut self, id: PcId) {
         if let Some(mut pc) = self.pcs.remove(&id) {
             pc.rtc.disconnect();
-            self.ufrag_map.retain(|_, v| *v != id);
-            for a in pc.remote_addrs {
-                if self.addr_map.get(&a) == Some(&id) {
-                    self.addr_map.remove(&a);
+            for u in &pc.ufrags {
+                if self.ufrag_map.get(u) == Some(&id) {
+                    self.ufrag_map.remove(u);
                 }
             }
-            self.ssrc_map.retain(|(p, _), _| *p != id);
+            for a in &pc.remote_addrs {
+                if self.addr_map.get(a) == Some(&id) {
+                    self.addr_map.remove(a);
+                }
+            }
+            for s in &pc.ssrcs {
+                self.ssrc_map.remove(&(id, *s));
+            }
         }
+    }
+
+    /// Route STUN for `ufrag` to connection `id` (a new local ufrag after an
+    /// ICE restart). The previous ufrag stays routable until the client
+    /// switches over; older ones are dropped.
+    pub(crate) fn add_ufrag(&mut self, id: PcId, ufrag: String) {
+        let Some(pc) = self.pcs.get_mut(&id) else { return };
+        if !pc.ufrags.contains(&ufrag) {
+            pc.ufrags.push(ufrag.clone());
+        }
+        while pc.ufrags.len() > crate::pc::MAX_UFRAGS {
+            let old = pc.ufrags.remove(0);
+            if self.ufrag_map.get(&old) == Some(&id) {
+                self.ufrag_map.remove(&old);
+            }
+        }
+        self.ufrag_map.insert(ufrag.clone(), id);
+        pc.ufrag = ufrag;
     }
 
     /// Re-read a connection's local ICE ufrag (it rotates on ICE restart) and
@@ -277,9 +326,7 @@ impl Engine {
         let Some(pc) = self.pcs.get_mut(&id) else { return };
         let current = pc.rtc.direct_api().local_ice_credentials().ufrag;
         if current != pc.ufrag {
-            self.ufrag_map.remove(&pc.ufrag);
-            self.ufrag_map.insert(current.clone(), id);
-            pc.ufrag = current;
+            self.add_ufrag(id, current);
         }
     }
 
@@ -315,10 +362,17 @@ impl Engine {
                 else {
                     return;
                 };
-                self.addr_map.insert(source, id);
-                if let Some(pc) = self.pcs.get_mut(&id) {
-                    pc.remote_addrs.push(source);
+                // learned before STUN integrity is checked: bound per
+                // connection, oldest address evicted
+                let Some(pc) = self.pcs.get_mut(&id) else { return };
+                if pc.remote_addrs.len() >= crate::pc::MAX_REMOTE_ADDRS {
+                    let old = pc.remote_addrs.remove(0);
+                    if self.addr_map.get(&old) == Some(&id) {
+                        self.addr_map.remove(&old);
+                    }
                 }
+                pc.remote_addrs.push(source);
+                self.addr_map.insert(source, id);
                 id
             }
         };
@@ -339,9 +393,11 @@ impl Engine {
     }
 
     /// A new ICE-TCP connection; frames to send are pushed into the returned
-    /// queue (RFC 4571 framing already applied).
+    /// queue (RFC 4571 framing already applied). The queue is bounded at
+    /// [`MEDIA_QUEUE_MAX_BYTES`](crate::queue::MEDIA_QUEUE_MAX_BYTES): frames
+    /// that do not fit are dropped.
     pub fn tcp_open(&mut self, local: SocketAddr, remote: SocketAddr) -> crate::queue::LocalQueue<Vec<u8>> {
-        let q = crate::queue::LocalQueue::new();
+        let q = crate::queue::LocalQueue::media(crate::queue::MEDIA_QUEUE_MAX_BYTES);
         self.tcp_conns.insert((local, remote), q.clone());
         q
     }
@@ -466,7 +522,10 @@ impl Engine {
                         let mut framed = Vec::with_capacity(data.len() + 2);
                         framed.extend_from_slice(&(data.len() as u16).to_be_bytes());
                         framed.extend_from_slice(&data);
-                        q.push(framed);
+                        // bounded by bytes: a stalled TCP peer loses frames, not memory
+                        if !q.push(framed) {
+                            self.tcp_dropped += 1;
+                        }
                     }
                 }
                 Output::Transmit(t) => {
@@ -624,6 +683,15 @@ impl Engine {
             }
     }
 
+    /// Like [`Engine::touch_info`], but the room hears about it without
+    /// batching (LiveKit: metadata / permission changes are immediate).
+    pub(crate) fn touch_info_now(&mut self, pid: Pid) {
+        self.touch_info(pid);
+        if let Some(p) = self.parts.get_mut(&pid) {
+            p.info_immediate = true;
+        }
+    }
+
     pub(crate) fn set_state(&mut self, pid: Pid, state: ParticipantState) {
         if let Some(p) = self.parts.get_mut(&pid)
             && state > p.state {
@@ -660,6 +728,10 @@ impl Engine {
             udp_sent_bytes: self.sockets.iter().map(|s| s.tx.sent_bytes).sum(),
             udp_dropped: self.sockets.iter().map(|s| s.tx.dropped).sum(),
             udp_unroutable: self.sockets.iter().map(|s| s.tx.unroutable).sum(),
+            relay_dropped_batches: self.relay_dropped_batches,
+            relay_dropped_msgs: self.relay_dropped_msgs,
+            tcp_dropped: self.tcp_dropped,
+            data_dropped: self.data_dropped,
         }
     }
 }
@@ -679,4 +751,14 @@ pub struct EngineStats {
     pub udp_sent_bytes: u64,
     pub udp_dropped: u64,
     pub udp_unroutable: u64,
+    /// cross-shard media batches dropped because the destination's media
+    /// mailbox was full
+    pub relay_dropped_batches: u64,
+    /// messages (mostly RTP packets) in those batches
+    pub relay_dropped_msgs: u64,
+    /// ICE-TCP frames dropped (connection send queue full)
+    pub tcp_dropped: u64,
+    /// client data packets dropped (per-participant rate limit, too many
+    /// destinations)
+    pub data_dropped: u64,
 }

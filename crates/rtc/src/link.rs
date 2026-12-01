@@ -417,6 +417,12 @@ impl Engine {
 
     /// A frame from the other end of `link`.
     pub fn on_link_frame(&mut self, link: LinkId, frame: Frame, now: Instant) {
+        self.apply_link_frame(link, frame, now);
+        // drain fan-out and flush the cross-shard outbox for this frame
+        self.process(now);
+    }
+
+    fn apply_link_frame(&mut self, link: LinkId, frame: Frame, now: Instant) {
         let Some(m) = frame.msg else { return };
         match m {
             frame::Msg::Info(i) => self.on_link_info(link, *i, now),
@@ -578,7 +584,7 @@ impl Engine {
         p.metadata = info.metadata.clone();
         p.attributes = info.attributes.clone();
         p.is_publisher = info.is_publisher;
-        p.sub_perm = i.sub_perm;
+        p.set_sub_perm(i.sub_perm);
         if let Some(perm) = &info.permission {
             p.permission = perm.clone();
         }
@@ -630,9 +636,11 @@ impl Engine {
                 codec: primary,
                 pt_codecs: Vec::new(),
                 encodings,
-                subscribers: Vec::new(),
+                subscribers: Default::default(),
                 fan_shards: Vec::new(),
                 sub_states: Default::default(),
+                layer_counts: Vec::new(),
+                ssrc_keys: Vec::new(),
                 remote_subs: Vec::new(),
                 link_subs: Vec::new(),
                 proxy: Some((link, lt.key)),
@@ -641,7 +649,7 @@ impl Engine {
                 dynacast_sent: Vec::new(),
                 dynacast_downgrade_at: None,
             };
-            self.tracks.insert(key, track);
+            self.insert_track(track);
             proxies.insert(lt.key, key);
             if let Some(p) = self.parts.get_mut(&pid) {
                 p.published.push(key);

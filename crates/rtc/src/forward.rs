@@ -139,19 +139,21 @@ impl Engine {
         left.state = ParticipantState::Disconnected as i32;
         left.disconnect_reason = pb::DisconnectReason::Migration as i32;
         let (hidden, dependent) = (self.parts[&pid].hidden, self.parts[&pid].dependent);
+        let local_sub = self.parts[&pid].sub_host == Some(self.shard);
         if let Some(r) = self.rooms.get_mut(room) {
             r.participants.retain(|x| *x != pid);
             r.by_identity.remove(identity);
+            if local_sub {
+                r.local_subs = r.local_subs.saturating_sub(1);
+            }
             if !dependent {
                 r.last_left = Some(now);
             }
-            let others = r.participants.clone();
-            for o in others {
-                if let Some(op) = self.parts.get(&o)
-                    && op.ready() && !hidden {
-                        op.send(Resp::Update(pb::ParticipantUpdate { participants: vec![left.clone()] }));
-                    }
-            }
+        }
+        if !hidden {
+            let mut list = Vec::new();
+            self.push_participant_update(room, left.clone(), false, &mut list);
+            self.send_participant_updates(room, list);
         }
         let room_info = self.rooms.get(room).map(|r| r.info.clone());
         self.webhook("participant_left", |e| {
@@ -159,7 +161,7 @@ impl Engine {
             e.participant = Some(left);
         });
         if self.cfg.participant_store {
-            self.events.push(ServiceEvent::ParticipantGone { room: room.to_owned(), identity: identity.to_owned() });
+            self.events.push(ServiceEvent::ParticipantGone { room: room.to_owned(), identity: identity.to_owned(), store: true });
         }
 
         // ---- join the destination
@@ -182,6 +184,9 @@ impl Engine {
         let r = self.rooms.get_mut(dest).expect("created");
         r.participants.push(pid);
         r.by_identity.insert(identity.to_owned(), pid);
+        if local_sub {
+            r.local_subs += 1;
+        }
         if !dependent {
             r.ever_joined = true;
         }
@@ -208,7 +213,7 @@ impl Engine {
         // ---- subscriptions in the destination
         let p = &self.parts[&pid];
         if p.auto_subscribe && p.permission.can_subscribe {
-            let keys: Vec<TrackKey> = self.tracks.values().filter(|t| t.room == dest && t.publisher != pid).map(|t| t.key).collect();
+            let keys: Vec<TrackKey> = self.room_tracks(dest, Some(pid));
             for k in keys {
                 self.subscribe(pid, k);
             }
@@ -354,16 +359,10 @@ impl Engine {
             return;
         }
         // the publisher's subscription permissions, by the subscriber's identity
-        if let Some(perm) = self.parts.get(&t.publisher).and_then(|p| p.sub_perm.as_ref()) {
-            let ok = perm.all_participants
-                || perm.track_permissions.iter().any(|tp| {
-                    let who = (!tp.participant_sid.is_empty() && tp.participant_sid == sub_sid)
-                        || (!tp.participant_identity.is_empty() && tp.participant_identity == identity);
-                    who && (tp.all_tracks || tp.track_sids.contains(&t.info.sid))
-                });
-            if !ok {
-                return;
-            }
+        if let Some(perm) = self.parts.get(&t.publisher).and_then(|p| p.sub_perm_index.as_ref())
+            && !perm.allows(sub_sid, identity, &t.info.sid)
+        {
+            return;
         }
         let meta = DownMeta {
             track_sid: t.info.sid.clone(),
@@ -380,7 +379,7 @@ impl Engine {
         let t = self.tracks.get_mut(&key).expect("checked");
         t.remote_subs.push((sub, host));
         t.add_fan_shard(host);
-        t.sub_states.insert(sub, DownState { codec: None, desired_max, disabled: false });
+        t.set_sub_state(sub, DownState { codec: None, desired_max, disabled: false });
         t.first_subscriber_notified = true;
         self.relay(host, Relay::AddDown { sub, track, meta: Box::new(meta) }, now);
         self.update_dynacast(key, now);
@@ -395,7 +394,7 @@ impl Engine {
         let Some(i) = t.remote_subs.iter().position(|(s, _)| *s == sub) else { return };
         let (_, host) = t.remote_subs.swap_remove(i);
         t.remove_fan_shard(host);
-        t.sub_states.remove(&sub);
+        t.remove_sub_state(&sub);
         let track = self.track_ref(key);
         self.relay(host, Relay::RemoveDown { sub, track }, now);
         self.update_dynacast(key, now);
@@ -513,7 +512,7 @@ impl Engine {
         now: Instant,
     ) -> Pid {
         let pid = Pid(self.next_id());
-        let signal = LocalQueue::new();
+        let signal = LocalQueue::signal();
         signal.close();
         let mut kind_details = info.kind_details.clone();
         if !kind_details.contains(&(pb::participant_info::KindDetail::Forwarded as i32)) {
@@ -536,6 +535,7 @@ impl Engine {
             joined_at_ms: crate::engine::unix_ms(),
             version: 0,
             info_dirty: false,
+            info_immediate: false,
             is_publisher: info.is_publisher,
             disconnect_reason: 0,
             auto_subscribe: false,
@@ -552,7 +552,12 @@ impl Engine {
             pending_backups: Vec::new(),
             published: Vec::new(),
             subscribed: Vec::new(),
-            wanted: Vec::new(),
+            wanted: Default::default(),
+            sub_limited: Vec::new(),
+            settings_pending: Default::default(),
+            settings_applied: None,
+            last_simulate: None,
+            data_tokens: (crate::data::DATA_BURST_BYTES, now),
             last_reliable_seq: 0,
             last_signal: now,
             created: now,
@@ -567,6 +572,7 @@ impl Engine {
             quality_score: 100.0,
             quality_sent: false,
             sub_perm: None,
+            sub_perm_index: None,
             denied: Vec::new(),
             data_tracks: Vec::new(),
             data_subs: Vec::new(),
@@ -645,17 +651,14 @@ impl Engine {
             if r.by_identity.get(&identity) == Some(&pid) {
                 r.by_identity.remove(&identity);
                 if self.cfg.participant_store {
-                    self.events.push(ServiceEvent::ParticipantGone { room: room.clone(), identity: identity.clone() });
+                    self.events.push(ServiceEvent::ParticipantGone { room: room.clone(), identity: identity.clone(), store: true });
                 }
             }
             r.last_left = Some(now);
-            for other in &r.participants {
-                if let Some(op) = self.parts.get(other)
-                    && op.ready() {
-                        op.send(Resp::Update(pb::ParticipantUpdate { participants: vec![info.clone()] }));
-                    }
-            }
         }
+        let mut list = Vec::new();
+        self.push_participant_update(&room, info.clone(), false, &mut list);
+        self.send_participant_updates(&room, list);
         let room_info = self.rooms.get(&room).map(|r| r.info.clone());
         self.webhook("participant_left", |e| {
             e.room = room_info;

@@ -124,7 +124,7 @@ fn sendmmsg(sock: &UdpSocket, dests: &[socket2::SockAddr], bufs: &[Vec<u8>]) -> 
         hdr.msg_iovlen = 1;
     }
     // SAFETY: all pointers reference live stack arrays / caller buffers for the call duration.
-    let r = unsafe { libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr(), n as u32, libc::MSG_DONTWAIT) };
+    let r = unsafe { libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr(), n as _, libc::MSG_DONTWAIT as _) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as usize) }
 }
 

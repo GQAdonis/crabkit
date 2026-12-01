@@ -20,6 +20,8 @@ pub use duration::{format_duration, parse_duration};
 pub enum ConfigError {
     #[error("yaml: {0}")]
     Yaml(#[from] serde_saphyr::Error),
+    #[error("toml: {0}")]
+    Toml(#[from] toml::de::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -629,6 +631,47 @@ pub struct CrabkitConfig {
     /// `host:port` other crabkit nodes connect to for direct forwarding
     /// (empty = the bind address or node IP, and `port`).
     pub advertise_address: String,
+    /// Open TCP connections (HTTP/WebSocket, ICE-TCP, TURN-TLS) one shard
+    /// accepts before refusing new ones. 0 = derived from the file
+    /// descriptor limit (90% of it, split across shards).
+    pub max_connections_per_shard: usize,
+    /// Open TCP connections from one IP address, per shard. 0 = unlimited.
+    /// Clients behind carrier-grade NAT share addresses, so keep it generous.
+    pub max_connections_per_ip: usize,
+    /// Keep-alive HTTP connections idle longer than this are closed.
+    #[serde(deserialize_with = "duration::de", serialize_with = "duration::ser")]
+    pub http_idle_timeout: Duration,
+    /// A request's head and body must arrive within this (slowloris guard).
+    #[serde(deserialize_with = "duration::de", serialize_with = "duration::ser")]
+    pub http_request_timeout: Duration,
+    /// Longest graceful drain on the first SIGTERM before rooms are closed
+    /// (0 = wait for every participant to leave). Keep it below the
+    /// orchestrator's grace period (Kubernetes `terminationGracePeriodSeconds`).
+    #[serde(deserialize_with = "duration::de", serialize_with = "duration::ser")]
+    pub max_drain_time: Duration,
+    /// A node whose heartbeat is older than this is dead and its rooms are
+    /// reassigned (at least 3 heartbeat intervals).
+    #[serde(deserialize_with = "duration::de", serialize_with = "duration::ser")]
+    pub node_dead_after: Duration,
+    /// New rooms are not placed on nodes above this CPU load (0..1; 0 = no limit).
+    pub node_cpu_limit: f32,
+    /// Redis layout for cluster state: `livekit` (shared with livekit-server
+    /// nodes) or `native` (crabkit-only, scales across Redis Cluster shards).
+    pub cluster_keyspace: ClusterKeyspace,
+}
+
+/// Where cluster state lives in Redis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterKeyspace {
+    /// livekit-server's keys (`nodes`, `room_node_map`, `rooms`): crabkit and
+    /// livekit-server nodes can share the cluster.
+    #[default]
+    Livekit,
+    /// crabkit-only keys: per-room ownership, node leases, sampled placement,
+    /// node-addressed RPC and sharded pub/sub. Every node of the cluster must
+    /// use it, and no livekit-server node may join.
+    Native,
 }
 
 /// Forwarding between crabkit nodes.
@@ -652,7 +695,44 @@ impl Default for CrabkitConfig {
             fanout_threshold: 16,
             cluster_forwarding: ClusterForwarding::Direct,
             advertise_address: String::new(),
+            max_connections_per_shard: 0,
+            max_connections_per_ip: 0,
+            http_idle_timeout: Duration::from_secs(120),
+            http_request_timeout: Duration::from_secs(30),
+            max_drain_time: Duration::ZERO,
+            node_dead_after: Duration::from_secs(10),
+            node_cpu_limit: 0.9,
+            cluster_keyspace: ClusterKeyspace::Livekit,
         }
+    }
+}
+
+/// Config file syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Yaml,
+    Toml,
+}
+
+impl ConfigFormat {
+    /// `.toml` files are TOML, other files YAML. A body without a path
+    /// (`--config-body`, `LIVEKIT_CONFIG`) is TOML if its first line has the
+    /// shape of TOML (a `[table]` header or `key = value`) and it parses as
+    /// TOML; anything else is YAML.
+    pub fn detect(body: &str, path: Option<&str>) -> Self {
+        if let Some(p) = path {
+            let toml = p.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+            return if toml { Self::Toml } else { Self::Yaml };
+        }
+        let first = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+        let tomlish = first.is_some_and(|l| {
+            (l.starts_with('[') && l.ends_with(']') && !l.contains(','))
+                || l.split_once('=').is_some_and(|(k, _)| {
+                    let k = k.trim().trim_matches('"');
+                    !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                })
+        });
+        if tomlish && toml::from_str::<toml::Table>(body).is_ok() { Self::Toml } else { Self::Yaml }
     }
 }
 
@@ -662,6 +742,23 @@ impl Config {
             return Ok(Self::default());
         }
         Ok(serde_saphyr::from_str(body)?)
+    }
+
+    pub fn from_toml(body: &str) -> Result<Self, ConfigError> {
+        if body.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(toml::from_str(body)?)
+    }
+
+    /// Parse a config in either format. `path` (if any) decides by its
+    /// extension (`.toml`; anything else is YAML, as for livekit-server);
+    /// without one, the body's shape decides (see [`ConfigFormat::detect`]).
+    pub fn parse(body: &str, path: Option<&str>) -> Result<Self, ConfigError> {
+        match ConfigFormat::detect(body, path) {
+            ConfigFormat::Toml => Self::from_toml(body),
+            ConfigFormat::Yaml => Self::from_yaml(body),
+        }
     }
 
     /// Dev mode as in `livekit-server --dev`.
@@ -697,7 +794,10 @@ impl Config {
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         if !self.key_file.is_empty() {
             let body = std::fs::read_to_string(&self.key_file)?;
-            let keys: BTreeMap<String, String> = serde_saphyr::from_str(&body)?;
+            let keys: BTreeMap<String, String> = match ConfigFormat::detect(&body, Some(&self.key_file)) {
+                ConfigFormat::Toml => toml::from_str(&body)?,
+                ConfigFormat::Yaml => serde_saphyr::from_str(&body)?,
+            };
             self.keys.extend(keys);
         }
         if self.keys.is_empty() {
@@ -714,6 +814,18 @@ impl Config {
         }
         if self.rtc.port_range_start != 0 && self.rtc.port_range_end <= self.rtc.port_range_start {
             return Err(ConfigError::Invalid("rtc.port_range_end must be > port_range_start".into()));
+        }
+        // a node must miss several heartbeats before others take its rooms
+        let min_dead = self.node_stats.stats_update_interval.max(Duration::from_millis(500)) * 3;
+        if self.crabkit.node_dead_after < min_dead {
+            tracing_free_warn(&format!(
+                "crabkit.node_dead_after is below 3 heartbeat intervals; using {}s",
+                min_dead.as_secs_f32()
+            ));
+            self.crabkit.node_dead_after = min_dead;
+        }
+        if !(0.0..=1.0).contains(&self.crabkit.node_cpu_limit) {
+            return Err(ConfigError::Invalid("crabkit.node_cpu_limit must be between 0 and 1".into()));
         }
         Ok(())
     }
@@ -803,5 +915,120 @@ mod io_config_tests {
         assert_eq!(c.psrpc.timeout, Duration::from_secs(5));
         assert_eq!(c.psrpc.compression.quality, 3);
         assert_eq!(c.psrpc.max_attempts, 3);
+    }
+}
+
+#[cfg(test)]
+mod toml_tests {
+    use super::*;
+
+    const YAML: &str = r#"
+port: 7880
+prometheus_port: 6789
+log_level: info
+region: eu-west
+keys:
+  APIkey1: secret-of-at-least-thirty-two-chars-1
+rtc:
+  udp_port: 7882
+  tcp_port: 7881
+  node_ip: 10.0.0.5
+  use_external_ip: false
+redis:
+  address: redis:6379
+  cluster_addresses: [a:6379, b:6379]
+room:
+  empty_timeout: 300
+  enabled_codecs:
+    - mime: audio/opus
+    - mime: video/vp8
+webhook:
+  api_key: APIkey1
+  urls: [https://example.com/hook]
+node_stats:
+  stats_update_interval: 2s
+  stats_rate_measurement_intervals: [10s, 1m]
+logging:
+  json: true
+crabkit:
+  threads: 8
+  max_drain_time: 30m
+  node_cpu_limit: 0.8
+  cluster_keyspace: native
+  cluster_forwarding: psrpc
+"#;
+
+    const TOML: &str = r#"
+port = 7880
+prometheus_port = 6789
+log_level = "info"
+region = "eu-west"
+
+[keys]
+APIkey1 = "secret-of-at-least-thirty-two-chars-1"
+
+[rtc]
+udp_port = 7882
+tcp_port = 7881
+node_ip = "10.0.0.5"
+use_external_ip = false
+
+[redis]
+address = "redis:6379"
+cluster_addresses = ["a:6379", "b:6379"]
+
+[room]
+empty_timeout = 300
+enabled_codecs = [{ mime = "audio/opus" }, { mime = "video/vp8" }]
+
+[webhook]
+api_key = "APIkey1"
+urls = ["https://example.com/hook"]
+
+[node_stats]
+stats_update_interval = "2s"
+stats_rate_measurement_intervals = ["10s", "1m"]
+
+[logging]
+json = true
+
+[crabkit]
+threads = 8
+max_drain_time = "30m"
+node_cpu_limit = 0.8
+cluster_keyspace = "native"
+cluster_forwarding = "psrpc"
+"#;
+
+    #[test]
+    fn toml_and_yaml_give_the_same_config() {
+        let y = Config::from_yaml(YAML).unwrap();
+        let t = Config::from_toml(TOML).unwrap();
+        // every field, compared through its serialized form
+        assert_eq!(sonic_rs::to_string(&y).unwrap(), sonic_rs::to_string(&t).unwrap());
+        assert_eq!(t.crabkit.max_drain_time, Duration::from_secs(1800));
+        assert_eq!(t.crabkit.cluster_keyspace, ClusterKeyspace::Native);
+        assert_eq!(t.redis.cluster_addresses.len(), 2);
+    }
+
+    #[test]
+    fn detects_the_format() {
+        assert_eq!(ConfigFormat::detect(TOML, None), ConfigFormat::Toml);
+        assert_eq!(ConfigFormat::detect(YAML, None), ConfigFormat::Yaml);
+        assert_eq!(ConfigFormat::detect("port: 7880", None), ConfigFormat::Yaml);
+        assert_eq!(ConfigFormat::detect("# comment\nport = 7880", None), ConfigFormat::Toml);
+        // YAML flow sequence and a YAML value containing '=' stay YAML
+        assert_eq!(ConfigFormat::detect("[a, b]", None), ConfigFormat::Yaml);
+        assert_eq!(ConfigFormat::detect("key_file: a=b.yaml", None), ConfigFormat::Yaml);
+        assert_eq!(ConfigFormat::detect("", Some("livekit.toml")), ConfigFormat::Toml);
+        assert_eq!(ConfigFormat::detect("port = 1", Some("livekit.yaml")), ConfigFormat::Yaml);
+        let c = Config::parse(TOML, None).unwrap();
+        assert_eq!(c.port, 7880);
+    }
+
+    #[test]
+    fn toml_errors_are_reported() {
+        let e = Config::from_toml("port = \"not a number\"").unwrap_err();
+        assert!(e.to_string().starts_with("toml:"), "{e}");
     }
 }

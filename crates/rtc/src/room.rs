@@ -21,11 +21,23 @@ pub struct Room {
     pub speakers: Vec<(String, f32)>,
     pub last_speaker_update: Instant,
     pub room_update_pending: bool,
+    /// last RoomUpdate broadcast (count changes are sent at most every
+    /// `ROOM_UPDATE_INTERVAL`)
+    pub last_room_update: Option<Instant>,
+    /// participant updates about subscriber-only participants waiting for
+    /// the next batch, by identity (LiveKit `batchedUpdates`)
+    pub batched_updates: FxHashMap<String, pb::ParticipantInfo>,
+    pub last_batch_flush: Option<Instant>,
+    /// participants whose subscriber session is hosted on this shard
+    /// (`place_sub`)
+    pub local_subs: usize,
     pub enable_remote_unmute: bool,
     pub sync_streams: bool,
     /// recently sent reliable data (seq-tagged) for late joiners — bounded
     pub data_cache: std::collections::VecDeque<(Instant, Pid, bytes::Bytes)>,
     pub user_nonces: std::collections::VecDeque<(Instant, bytes::Bytes)>,
+    /// the nonces in `user_nonces`, for O(1) dedupe
+    pub nonce_set: rustc_hash::FxHashSet<bytes::Bytes>,
     pub agent_dispatches: Vec<pb::AgentDispatch>,
     /// agent participant identity → job id
     pub agent_jobs: FxHashMap<String, String>,
@@ -53,10 +65,15 @@ impl Room {
             speakers: Vec::new(),
             last_speaker_update: now,
             room_update_pending: false,
+            last_room_update: None,
+            batched_updates: FxHashMap::default(),
+            last_batch_flush: None,
+            local_subs: 0,
             enable_remote_unmute: false,
             sync_streams: false,
             data_cache: Default::default(),
             user_nonces: Default::default(),
+            nonce_set: Default::default(),
             agent_dispatches: Vec::new(),
             agent_jobs: FxHashMap::default(),
             has_published: Default::default(),

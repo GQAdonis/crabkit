@@ -119,7 +119,11 @@ async fn serve(st: Rc<ShardState>, stream: compio::net::TcpStream, leftover: Vec
     let (stream, buffered) = conn.into_parts();
     let (mut reader, mut writer) = ws::into_split(stream, buffered, 1 << 20);
     let json = Rc::new(Cell::new(false));
-    let out: LocalQueue<pb::ServerMessage> = LocalQueue::new();
+    // a worker that stops reading is closed rather than buffered forever
+    let out: LocalQueue<pb::ServerMessage> = LocalQueue::bounded(
+        crabkit_rtc::queue::QueueLimits::reliable(4096, 16 << 20),
+        crabkit_proto::Message::encoded_len,
+    );
     let writer_task = {
         let (out, json) = (out.clone(), json.clone());
         compio::runtime::spawn(async move {
@@ -763,11 +767,10 @@ pub mod cluster {
     }
 
     async fn enabled(st: &Rc<ShardState>) -> Enabled {
-        if let Some((at, e)) = &st.agents.borrow().enabled {
-            if at.elapsed() < ENABLED_TTL {
+        if let Some((at, e)) = &st.agents.borrow().enabled
+            && at.elapsed() < ENABLED_TTL {
                 return e.clone();
             }
-        }
         let Some(bus) = st.bus.borrow().clone() else { return Enabled::default() };
         let body = rpc::CheckEnabledRequest::default().encode_to_vec();
         let res = bus

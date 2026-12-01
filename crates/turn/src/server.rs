@@ -660,6 +660,102 @@ mod tests {
         Session { username: s.username.clone(), key: s.key, nonce: s.nonce.clone() }
     }
 
+    /// Authenticated requests of every method with random attributes, plus
+    /// mutated and random datagrams/streams (release builds abort on panic).
+    #[test]
+    fn fuzz_client_messages() {
+        let iters = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000usize);
+        let seed = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| fastrand::u64(..));
+        eprintln!("fuzz seed {seed}");
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut srv = server();
+        let mut now = Instant::now();
+        let creds = Credentials::new(HashMap::from([("key".into(), "secret".into())]), 300);
+        let (username, password) = creds.issue("key", "alice", unix_now()).unwrap();
+        let udp = Client { transport: Transport::Udp, local: "10.0.0.1:3478".parse().unwrap(), remote: "203.0.113.5:5000".parse().unwrap() };
+        let tcp = Client { transport: Transport::Stream(1), ..udp };
+        let mut out = Vec::new();
+        Writer::new(&mut out, stun::ALLOCATE, Class::Request, [1; 12]).attr(stun::ATTR_REQUESTED_TRANSPORT, &[UDP, 0, 0, 0]);
+        let r = reply(srv.on_client(udp, &out, now));
+        let (m, _) = Message::parse(&r).unwrap();
+        let nonce = m.string(stun::ATTR_NONCE).unwrap().to_owned();
+        let s = Session { key: stun::long_term_key(&username, crate::REALM, &password), username, nonce };
+        let methods = [stun::BINDING, stun::ALLOCATE, stun::REFRESH, stun::SEND, stun::CREATE_PERMISSION, stun::CHANNEL_BIND, 0x3ff];
+        let attrs = [
+            stun::ATTR_CHANNEL_NUMBER,
+            stun::ATTR_LIFETIME,
+            stun::ATTR_XOR_PEER_ADDRESS,
+            stun::ATTR_DATA,
+            stun::ATTR_REQUESTED_ADDRESS_FAMILY,
+            stun::ATTR_EVEN_PORT,
+            stun::ATTR_REQUESTED_TRANSPORT,
+            stun::ATTR_DONT_FRAGMENT,
+            stun::ATTR_RESERVATION_TOKEN,
+            0x7777,
+        ];
+        let peers: [SocketAddr; 3] = ["10.0.0.1:7882".parse().unwrap(), "8.8.8.8:53".parse().unwrap(), "[::1]:7882".parse().unwrap()];
+        let mut corpus: Vec<Vec<u8>> = vec![out];
+        let mut relays = Vec::new();
+        for i in 0..iters {
+            let buf = match rng.u8(..4) {
+                0 => {
+                    let method = methods[rng.usize(..methods.len())];
+                    request(&s, method, rng.u8(..), |w| {
+                        for _ in 0..rng.usize(..4) {
+                            let t = attrs[rng.usize(..attrs.len())];
+                            if t == stun::ATTR_XOR_PEER_ADDRESS {
+                                w.xor_address(t, peers[rng.usize(..peers.len())]);
+                            } else {
+                                let v: Vec<u8> = (0..rng.usize(..12)).map(|_| rng.u8(..)).collect();
+                                w.attr(t, &v);
+                            }
+                        }
+                    })
+                }
+                1 => {
+                    let mut b = corpus[rng.usize(..corpus.len())].clone();
+                    for _ in 0..rng.usize(1..5) {
+                        if !b.is_empty() {
+                            let j = rng.usize(..b.len());
+                            b[j] = rng.u8(..);
+                        }
+                    }
+                    if rng.bool() {
+                        b.truncate(rng.usize(..=b.len()));
+                    }
+                    b
+                }
+                2 => {
+                    // ChannelData
+                    let mut b = vec![0x40 | rng.u8(..0x3f), rng.u8(..), 0, 0];
+                    let n = rng.usize(..64);
+                    b[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                    b.extend((0..rng.usize(..80)).map(|_| rng.u8(..)));
+                    b
+                }
+                _ => (0..rng.usize(..300)).map(|_| rng.u8(..)).collect(),
+            };
+            let client = if rng.bool() { udp } else { tcp };
+            if let ClientAction::Allocate { relay, .. } = srv.on_client(client, &buf, now) {
+                let addr: SocketAddr = format!("10.0.0.1:{}", 30000 + (i % 1000)).parse().unwrap();
+                let _ = srv.relay_ready(relay, rng.bool().then_some(addr), now);
+                relays.push(relay);
+            }
+            let _ = stun::parse_channel_data(&buf, rng.bool());
+            if let Some(&relay) = relays.last() {
+                let mut sink = Vec::new();
+                let _ = srv.on_peer(relay, peers[rng.usize(..peers.len())], &buf, now, &mut sink);
+            }
+            if corpus.len() < 64 {
+                corpus.push(buf);
+            }
+            now += Duration::from_millis(rng.u64(..5000));
+            if i % 100 == 0 {
+                let _ = srv.tick(now);
+            }
+        }
+    }
+
     #[test]
     fn binding_and_stale_nonce() {
         let mut srv = server();

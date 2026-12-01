@@ -1,0 +1,32 @@
+# systemd unit for a bare-metal or VM crabkit node.
+#   install -Dm755 target/release/crabkit /usr/local/bin/crabkit
+#   install -Dm640 livekit.yaml /etc/crabkit/livekit.yaml
+#   cp deploy/crabkit.service /etc/systemd/system/ && systemctl enable --now crabkit
+[Unit]
+Description=crabkit LiveKit-compatible SFU
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/crabkit --config /etc/crabkit/livekit.yaml
+DynamicUser=yes
+# one descriptor per TCP client (signaling, ICE-TCP, TURN)
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+Restart=always
+RestartSec=2
+# SIGTERM drains (no new rooms, calls continue); keep this above
+# crabkit.max_drain_time so the final room close and deregistration run
+KillSignal=SIGTERM
+TimeoutStopSec=1860
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

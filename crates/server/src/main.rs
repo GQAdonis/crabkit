@@ -175,14 +175,16 @@ fn env_overrides() -> Vec<(String, String)> {
 }
 
 fn load_config(a: &Cli, overrides: &[(String, String)]) -> Result<Config, String> {
-    let body = if let Some(b) = &a.config_body {
-        b.clone()
+    // YAML (livekit-server's format) or TOML: by extension, or by content
+    // for --config-body / LIVEKIT_CONFIG
+    let (body, path) = if let Some(b) = &a.config_body {
+        (b.clone(), None)
     } else if let Some(path) = &a.config {
-        std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?
+        (std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?, Some(path.as_str()))
     } else {
-        String::new()
+        (String::new(), None)
     };
-    let mut c = Config::from_yaml(&body).map_err(|e| e.to_string())?;
+    let mut c = Config::parse(&body, path).map_err(|e| e.to_string())?;
     // generated flags first, base flags after (livekit `updateFromCLI`)
     let mut all = env_overrides();
     all.extend_from_slice(overrides);
@@ -231,7 +233,7 @@ fn load_config(a: &Cli, overrides: &[(String, String)]) -> Result<Config, String
     Ok(c)
 }
 
-fn init_logging(level: &str) {
+fn init_logging_with(json: bool, level: &str) {
     use tracing_subscriber::filter::{LevelFilter, Targets};
     use tracing_subscriber::prelude::*;
     let lvl = match level.to_ascii_lowercase().as_str() {
@@ -249,7 +251,13 @@ fn init_logging(level: &str) {
         .with_target("dimpl", deps)
         .with_target("is", deps)
         .with_target("sctp_proto", deps);
-    tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().compact()).with(filter).init();
+    // `logging.json: true`: one JSON object per line, for log pipelines
+    let (json_layer, text_layer) = if json {
+        (Some(tracing_subscriber::fmt::layer().json().flatten_event(true).with_current_span(false)), None)
+    } else {
+        (None, Some(tracing_subscriber::fmt::layer().compact()))
+    };
+    tracing_subscriber::registry().with(json_layer).with(text_layer).with(filter).init();
 }
 
 /// Block SIGINT/SIGTERM/SIGQUIT for this thread (and threads spawned later).
@@ -272,6 +280,7 @@ fn shutdown_signals() -> libc::sigset_t {
 fn run_until_shutdown(server: &crabkit_service::Server, signals: &libc::sigset_t) {
     let mut draining = false;
     let mut waited = 0u32;
+    let max_drain = server.max_drain_time();
     loop {
         let timeout = libc::timespec { tv_sec: 1, tv_nsec: 0 };
         // SAFETY: valid set and timespec; siginfo is optional.
@@ -294,6 +303,12 @@ fn run_until_shutdown(server: &crabkit_service::Server, signals: &libc::sigset_t
                 tracing::info!(participants = n, "waiting for participants to exit");
             }
             waited += 1;
+            // stay inside the orchestrator's grace period, so the cleanup
+            // below runs instead of a SIGKILL
+            if !max_drain.is_zero() && u64::from(waited) >= max_drain.as_secs().max(1) {
+                tracing::info!(participants = n, "drain time exceeded, closing all rooms");
+                break;
+            }
         }
     }
     server.shutdown();
@@ -333,7 +348,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-    init_logging(config.effective_log_level());
+    init_logging_with(config.logging.json, config.effective_log_level());
     // handled synchronously below; blocked before the shard threads spawn so
     // they inherit the mask and never take the signal themselves
     let signals = shutdown_signals();

@@ -82,16 +82,17 @@ async fn egress(st: &Rc<ShardState>, req: &Request, enc: Encoding, v: &Verified,
                 metadata,
                 ..Default::default()
             };
-            if st.redis.is_some() && req.header(crate::cluster::FORWARDED).is_none() {
+            if st.redis.is_some() && !crate::cluster::is_forwarded(req) {
                 match st.route_room(&room, false).await {
                     crate::cluster::Route::Local => {}
                     crate::cluster::Route::Remote(owner) => return Ok(crate::cluster::proxy_http(req, owner).await),
-                    crate::cluster::Route::Peer(_) => {
-                        let topic = crate::nodes::participant_topic(&room, &info.egress_id);
+                    crate::cluster::Route::Peer(node) => {
+                        let topic = crate::nodes::participant_topic_on(st, &room, &info.egress_id, &node);
                         crate::nodes::call::<_, pb::ParticipantInfo>(st, "Participant", "UpdateParticipant", topic, &up).await?;
                         return Ok(encode(enc, &info));
                     }
                     crate::cluster::Route::NotFound => return Err(TwirpError::new("not_found", "room not found")),
+                    crate::cluster::Route::Unavailable => return Err(TwirpError::new("unavailable", "room routing unavailable")),
                 }
             }
             st.exec(st.shard_for(&room), move |e, now| e.update_participant(&up, now))
@@ -362,13 +363,12 @@ async fn ingress(st: &Rc<ShardState>, req: &Request, enc: Encoding, v: &Verified
             let r: pb::DeleteIngressRequest = decode(enc, body)?;
             let io = st.io.clone().ok_or_else(ingress_not_connected)?;
             let mut info = io.load_ingress(&r.ingress_id).await.map_err(psrpc_err)?;
-            if active(&info) {
-                if let Err(e) =
+            if active(&info)
+                && let Err(e) =
                     crate::psrpc::handler_rpc(st, "IngressHandler", "DeleteIngress", r.ingress_id.clone(), r.encode_to_vec()).await
                 {
                     tracing::warn!("could not stop active ingress: {e}");
                 }
-            }
             io.delete_ingress(&info).await.map_err(psrpc_err)?;
             info.state.get_or_insert_with(Default::default).status = pb::ingress_state::Status::EndpointInactive as i32;
             Ok(encode(enc, &info))

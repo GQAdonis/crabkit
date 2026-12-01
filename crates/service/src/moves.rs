@@ -70,9 +70,10 @@ pub async fn move_participant(st: &Rc<ShardState>, req: pb::MoveParticipantReque
         Some(node) => {
             // another node (crabkit or livekit-server): its node services
             let create = pb::CreateRoomRequest { name: dest.clone(), ..Default::default() };
-            let room = crate::nodes::call::<_, pb::Room>(st, "RoomManager", "CreateRoom", node, &create).await?;
+            let room = crate::nodes::call::<_, pb::Room>(st, "RoomManager", "CreateRoom", node.clone(), &create).await?;
             let list = pb::ListParticipantsRequest { room: dest.clone() };
-            let participants = crate::nodes::call::<_, pb::ListParticipantsResponse>(st, "Room", "ListParticipants", dest.clone(), &list)
+            let topic = crate::nodes::room_topic(st, &dest, &node);
+            let participants = crate::nodes::call::<_, pb::ListParticipantsResponse>(st, "Room", "ListParticipants", topic, &list)
                 .await
                 .map(|r| r.participants)
                 .unwrap_or_default();

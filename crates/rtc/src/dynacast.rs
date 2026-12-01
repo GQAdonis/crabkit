@@ -35,23 +35,12 @@ pub fn codec_name(c: Codec) -> &'static str {
 }
 
 impl Engine {
-    /// Per codec, which of LOW/MEDIUM/HIGH any subscriber currently needs.
+    /// Per codec, which of LOW/MEDIUM/HIGH any subscriber currently needs
+    /// (local and remote subscribers from the track's incremental counters,
+    /// plus forward links): O(codecs + links), not O(subscribers).
     fn needed_layers(&self, key: TrackKey) -> Vec<(Codec, [bool; 3])> {
         let Some(track) = self.tracks.get(&key) else { return Vec::new() };
-        let mut out: Vec<(Codec, [bool; 3])> = track.codecs.iter().map(|c| (*c, [false; 3])).collect();
-        for st in track.sub_states.values() {
-            if st.disabled {
-                continue;
-            }
-            // before negotiation the subscriber's codec is unknown: count it
-            // against the primary so the publisher keeps encoding
-            let codec = st.codec.unwrap_or(track.codec);
-            let Some((_, layers)) = out.iter_mut().find(|(c, _)| *c == codec) else { continue };
-            let max = st.desired_max.min(2) as usize;
-            for l in layers.iter_mut().take(max + 1) {
-                *l = true;
-            }
-        }
+        let mut out = track.needed_layers();
         self.link_wants(key, &mut out);
         out
     }

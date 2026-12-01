@@ -19,6 +19,10 @@ use crabkit_rtc::queue::LocalQueue;
 use crabkit_turn::{Client, ClientAction, RelayId, Server, Transport};
 use rustc_hash::FxHashMap;
 
+/// TURN over TCP/TLS: time allowed for the handshake and first STUN message,
+/// and the longest silence afterwards (allocations last 10 minutes).
+const STREAM_FIRST_FRAME: Duration = Duration::from_secs(10);
+const STREAM_IDLE: Duration = Duration::from_secs(11 * 60);
 const MAX_FRAME: usize = 65_535 + 4;
 const BIND_RETRIES: usize = 50;
 
@@ -76,7 +80,12 @@ fn udp_socket(addr: SocketAddr, reuse_port: bool) -> io::Result<UdpSocket> {
 
 impl TurnShard {
     /// Bind this shard's TURN sockets and start serving.
-    pub fn start(shared: Arc<TurnShared>, shard: usize, shards: usize) -> io::Result<Rc<Self>> {
+    pub fn start(
+        shared: Arc<TurnShared>,
+        shard: usize,
+        shards: usize,
+        limiter: Rc<crate::limits::ConnLimiter>,
+    ) -> io::Result<Rc<Self>> {
         // this shard's slice of the relay port range
         let (lo, hi) = shared.relay_range;
         let span = (u32::from(hi) - u32::from(lo) + 1) / shards.max(1) as u32;
@@ -110,14 +119,24 @@ impl TurnShard {
         for l in tls_listeners {
             let turn = turn.clone();
             let l = compio::net::TcpListener::from_std(l)?;
+            let limiter = limiter.clone();
             compio::runtime::spawn(async move {
                 loop {
                     match l.accept().await {
                         Ok((stream, remote)) => {
+                            let Some(guard) = limiter.admit(remote.ip()) else { continue };
                             let turn = turn.clone();
-                            compio::runtime::spawn(async move { turn.serve_stream(stream, remote).await }).detach();
+                            compio::runtime::spawn(async move {
+                                turn.serve_stream(stream, remote).await;
+                                drop(guard);
+                            })
+                            .detach();
                         }
-                        Err(e) => tracing::debug!("turn accept: {e}"),
+                        Err(e) => {
+                            // EMFILE and friends: back off instead of spinning the core
+                            tracing::warn!("turn accept: {e}");
+                            compio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             })
@@ -243,7 +262,9 @@ impl TurnShard {
         let client = Client { transport: Transport::Stream(id), local, remote };
         // plaintext frames to send; an empty item just wakes the writer to
         // flush pending TLS records (handshake, alerts)
-        let queue: LocalQueue<Vec<u8>> = LocalQueue::new();
+        // bounded: a client that stops reading loses frames instead of
+        // growing this queue without limit
+        let queue: LocalQueue<Vec<u8>> = LocalQueue::media(crabkit_rtc::queue::MEDIA_QUEUE_MAX_BYTES);
         self.streams.borrow_mut().insert(id, queue.clone());
         let writer = {
             let queue = queue.clone();
@@ -283,6 +304,7 @@ impl TurnShard {
         };
         let mut raw: Vec<u8> = Vec::with_capacity(MAX_FRAME);
         let mut buf: Vec<u8> = Vec::with_capacity(2 * MAX_FRAME);
+        let mut seen_frame = false;
         'conn: loop {
             // hand every complete STUN message / ChannelData frame to the server
             let mut pos = 0;
@@ -297,6 +319,7 @@ impl TurnShard {
                 if b.len() < frame {
                     break;
                 }
+                seen_frame = true;
                 let action = self.server.borrow_mut().on_client(client, &b[..frame], Instant::now());
                 self.act(client, action);
                 pos += frame;
@@ -307,7 +330,12 @@ impl TurnShard {
             }
             raw.clear();
             raw.reserve(MAX_FRAME);
-            let BufResult(res, b) = (&stream).read(std::mem::take(&mut raw)).await;
+            // the TLS handshake and first Allocate must come quickly; after
+            // that, clients refresh allocations at least every 10 minutes
+            let idle = if seen_frame { STREAM_IDLE } else { STREAM_FIRST_FRAME };
+            let Ok(BufResult(res, b)) = compio::time::timeout(idle, (&stream).read(std::mem::take(&mut raw))).await else {
+                break;
+            };
             raw = b;
             match res {
                 Ok(0) | Err(_) => break,

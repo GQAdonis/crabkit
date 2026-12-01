@@ -11,3 +11,6 @@ prost-reflect.workspace = true
 sonic-rs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+fastrand.workspace = true

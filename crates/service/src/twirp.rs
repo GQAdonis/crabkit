@@ -138,8 +138,8 @@ impl From<crabkit_psrpc::Error> for TwirpError {
                 if let Ok(st) = pb::SipStatus::decode(d.value.as_slice()) {
                     sip_status_meta(&st, &mut meta);
                 }
-            } else if d.type_url.ends_with("/livekit.SIPTransferError") {
-                if let Ok(te) = pb::SipTransferError::decode(d.value.as_slice()) {
+            } else if d.type_url.ends_with("/livekit.SIPTransferError")
+                && let Ok(te) = pb::SipTransferError::decode(d.value.as_slice()) {
                     let reason = pb::SipTransferReason::try_from(te.reason).map_or("", |r| r.as_str_name());
                     meta.push(("sip_transfer_reason".into(), reason.to_owned()));
                     if !te.transfer_id.is_empty() {
@@ -149,7 +149,6 @@ impl From<crabkit_psrpc::Error> for TwirpError {
                         sip_status_meta(st, &mut meta);
                     }
                 }
-            }
         }
         if !e.details.is_empty() {
             let st = RpcStatus { code: grpc, message: e.msg.clone(), details: e.details.clone() };
@@ -243,7 +242,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
     }
     let body = &req.body;
     let st = st.clone();
-    let forwarded = req.header(crate::cluster::FORWARDED).is_some();
+    let forwarded = crate::cluster::is_forwarded(req);
     // cluster: run room-scoped calls on the room's node
     // a room on a livekit-server node: its node services over psrpc
     macro_rules! route {
@@ -258,6 +257,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                     #[allow(unused_variables)]
                     crate::cluster::Route::Peer($node) => return $peer,
                     crate::cluster::Route::NotFound => return Err(TwirpError::new("not_found", "room not found")),
+                    crate::cluster::Route::Unavailable => return Err(TwirpError::new("unavailable", "room routing unavailable")),
                 }
             }
         };
@@ -293,7 +293,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                 route!(&r.room, st.svc.config.room.auto_create, |node| {
                     if st.svc.config.room.auto_create {
                         let create = pb::CreateRoomRequest { name: r.room.clone(), ..Default::default() };
-                        crate::nodes::call::<_, pb::Room>(&st, "RoomManager", "CreateRoom", node, &create).await?;
+                        crate::nodes::call::<_, pb::Room>(&st, "RoomManager", "CreateRoom", node.clone(), &create).await?;
                     }
                     let d = pb::AgentDispatch {
                         id: crabkit_psrpc::new_id("AD_"),
@@ -306,7 +306,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                         thread_id: r.thread_id.clone(),
                         state: None,
                     };
-                    peer!("AgentDispatchInternal", "CreateDispatch", r.room.clone(), &d, pb::AgentDispatch)
+                    peer!("AgentDispatchInternal", "CreateDispatch", crate::nodes::room_topic(&st, &r.room, &node), &d, pb::AgentDispatch)
                 });
                 let d = on_room!(r.room.clone(), |e, now| e.create_dispatch(&r, now))?;
                 Ok(encode(enc, &d))
@@ -314,7 +314,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             "DeleteDispatch" => {
                 let r: pb::DeleteAgentDispatchRequest = decode(enc, body)?;
                 require_room_admin(&v, &r.room)?;
-                route!(&r.room, false, |node| peer!("AgentDispatchInternal", "DeleteDispatch", r.room.clone(), &r, pb::AgentDispatch));
+                route!(&r.room, false, |node| peer!("AgentDispatchInternal", "DeleteDispatch", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::AgentDispatch));
                 let d = on_room!(r.room.clone(), |e, now| e.delete_dispatch(&r.room, &r.dispatch_id, now))?;
                 Ok(encode(enc, &d))
             }
@@ -322,7 +322,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                 let r: pb::ListAgentDispatchRequest = decode(enc, body)?;
                 require_room_admin(&v, &r.room)?;
                 route!(&r.room, false, |node| {
-                    peer!("AgentDispatchInternal", "ListDispatch", r.room.clone(), &r, pb::ListAgentDispatchResponse)
+                    peer!("AgentDispatchInternal", "ListDispatch", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::ListAgentDispatchResponse)
                 });
                 let agent_dispatches = on_room!(r.room.clone(), |e, _now| e.list_dispatch(&r.room, &r.dispatch_id))?;
                 Ok(encode(enc, &pb::ListAgentDispatchResponse { agent_dispatches }))
@@ -368,8 +368,8 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             route!(&r.room, false, |node| {
                 // livekit-server loads the room on its node first
                 let create = pb::CreateRoomRequest { name: r.room.clone(), ..Default::default() };
-                crate::nodes::call::<_, pb::Room>(&st, "RoomManager", "CreateRoom", node, &create).await?;
-                peer!("Room", "DeleteRoom", r.room.clone(), &r, pb::DeleteRoomResponse)
+                crate::nodes::call::<_, pb::Room>(&st, "RoomManager", "CreateRoom", node.clone(), &create).await?;
+                peer!("Room", "DeleteRoom", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::DeleteRoomResponse)
             });
             on_room!(r.room.clone(), |e, now| e.delete_room(&r.room, now))?;
             Ok(encode(enc, &pb::DeleteRoomResponse {}))
@@ -377,14 +377,14 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
         "ListParticipants" => {
             let r: pb::ListParticipantsRequest = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
-            route!(&r.room, false, |node| peer!("Room", "ListParticipants", r.room.clone(), &r, pb::ListParticipantsResponse));
+            route!(&r.room, false, |node| peer!("Room", "ListParticipants", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::ListParticipantsResponse));
             let participants = on_room!(r.room.clone(), |e, _now| e.list_participants(&r.room))?;
             Ok(encode(enc, &pb::ListParticipantsResponse { participants }))
         }
         "GetParticipant" => {
             let r: pb::RoomParticipantIdentity = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
-            route!(&r.room, false, |node| peer!("Room", "GetParticipant", r.room.clone(), &r, pb::ParticipantInfo));
+            route!(&r.room, false, |node| peer!("Room", "GetParticipant", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::ParticipantInfo));
             let p = on_room!(r.room.clone(), |e, _now| e.get_participant(&r.room, &r.identity))?;
             Ok(encode(enc, &p))
         }
@@ -395,7 +395,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                 if !crate::nodes::has_participant(&st, &r.room, &r.identity).await {
                     return Err(TwirpError::new("not_found", "participant not found"));
                 }
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "RemoveParticipant", topic, &r, pb::RemoveParticipantResponse)
             });
             on_room!(r.room.clone(), |e, now| e.remove_participant(&r.room, &r.identity, now))?;
@@ -405,7 +405,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             let r: pb::MuteRoomTrackRequest = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "MutePublishedTrack", topic, &r, pb::MuteRoomTrackResponse)
             });
             let track = on_room!(r.room.clone(), |e, now| e.mute_published_track(
@@ -421,7 +421,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             let r: pb::UpdateParticipantRequest = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "UpdateParticipant", topic, &r, pb::ParticipantInfo)
             });
             let p = on_room!(r.room.clone(), |e, now| e.update_participant(&r, now))?;
@@ -431,7 +431,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             let r: pb::UpdateSubscriptionsRequest = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "UpdateSubscriptions", topic, &r, pb::UpdateSubscriptionsResponse)
             });
             on_room!(r.room.clone(), |e, now| e.update_subscriptions(&r, now))?;
@@ -440,7 +440,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
         "SendData" => {
             let r: pb::SendDataRequest = decode(enc, body)?;
             require_room_admin(&v, &r.room)?;
-            route!(&r.room, false, |node| peer!("Room", "SendData", r.room.clone(), &r, pb::SendDataResponse));
+            route!(&r.room, false, |node| peer!("Room", "SendData", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::SendDataResponse));
             on_room!(r.room.clone(), |e, now| e.send_data(&r, now))?;
             Ok(encode(enc, &pb::SendDataResponse {}))
         }
@@ -451,7 +451,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             if lim > 0 && r.metadata.len() > lim {
                 return Err(TwirpError::new("invalid_argument", "metadata exceeds limits"));
             }
-            route!(&r.room, false, |node| peer!("Room", "UpdateRoomMetadata", r.room.clone(), &r, pb::Room));
+            route!(&r.room, false, |node| peer!("Room", "UpdateRoomMetadata", crate::nodes::room_topic(&st, &r.room, &node), &r, pb::Room));
             let room = on_room!(r.room.clone(), |e, now| e.update_room_metadata(&r.room, &r.metadata, now))?;
             Ok(encode(enc, &room))
         }
@@ -462,7 +462,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
                 return Err(TwirpError::new("invalid_argument", "destination identity is required"));
             }
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.destination_identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.destination_identity, &node);
                 peer!("Participant", "PerformRpc", topic, &r, pb::PerformRpcResponse)
             });
             // a forwarded participant's mirror: the RPC goes to its source
@@ -484,7 +484,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             require_dest_permission(&v, &r.room, &r.destination_room)?;
             same_room_check(&r.room, &r.destination_room)?;
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "ForwardParticipant", topic, &r, pb::ForwardParticipantResponse)
             });
             let res = crate::moves::forward_participant(&st, r).await?;
@@ -495,7 +495,7 @@ async fn dispatch(st: &Rc<ShardState>, req: &Request) -> Result<Response, TwirpE
             require_dest_permission(&v, &r.room, &r.destination_room)?;
             same_room_check(&r.room, &r.destination_room)?;
             route!(&r.room, false, |node| {
-                let topic = crate::nodes::participant_topic(&r.room, &r.identity);
+                let topic = crate::nodes::participant_topic_on(&st, &r.room, &r.identity, &node);
                 peer!("Participant", "MoveParticipant", topic, &r, pb::MoveParticipantResponse)
             });
             let res = crate::moves::move_participant(&st, r).await?;

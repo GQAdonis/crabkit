@@ -164,9 +164,14 @@ type EventFn = Rc<dyn Fn(&str, &[u8])>;
 /// Every response of a multi RPC.
 pub type MultiResult = Result<Vec<Result<Bytes, Error>>, Error>;
 
+/// Picks the services that use sharded pub/sub (by service name).
+type ShardedFn = fn(&str) -> bool;
+
 pub(crate) struct Inner {
     pub(crate) redis: crabkit_redis::Client,
     ps: crabkit_redis::PubSub,
+    /// sharded pub/sub (SSUBSCRIBE/SPUBLISH) for the services `sharded` picks
+    sharded: Option<(crabkit_redis::PubSub, ShardedFn)>,
     pub(crate) client_id: String,
     pub(crate) server_id: String,
     pub(crate) compress: Compress,
@@ -183,6 +188,30 @@ pub(crate) struct Inner {
     pub(crate) closed: Cell<bool>,
 }
 
+impl Inner {
+    /// Whether `channel` belongs to a sharded service (channels start with
+    /// the service name, which needs no escaping).
+    fn sharded_channel(&self, channel: &str) -> bool {
+        self.sharded.as_ref().is_some_and(|(_, f)| f(channel.split('|').next().unwrap_or("")))
+    }
+
+    fn pubsub_for(&self, channel: &str) -> &crabkit_redis::PubSub {
+        match &self.sharded {
+            Some((ps, _)) if self.sharded_channel(channel) => ps,
+            _ => &self.ps,
+        }
+    }
+
+    async fn publish(&self, channel: &str, payload: &[u8]) -> Result<(), Error> {
+        let r = if self.sharded_channel(channel) {
+            self.redis.spublish(channel, payload).await
+        } else {
+            self.redis.publish(channel, payload).await
+        };
+        r.map_err(Error::from)
+    }
+}
+
 /// Shard-local psrpc bus over Redis (cheap to clone).
 #[derive(Clone)]
 pub struct Bus {
@@ -193,12 +222,36 @@ impl Bus {
     /// Start the bus on the current runtime. `node_id` is used as both the
     /// client and the server id (LiveKit does the same for node-addressed RPCs).
     pub fn new(redis: crabkit_redis::Client, node_id: Option<&str>, compress: Compress) -> Self {
+        Self::with_sharding(redis, node_id, compress, None)
+    }
+
+    /// Like [`new`](Self::new), but the services for which `sharded(service)`
+    /// is true use Redis sharded pub/sub: on Redis Cluster their messages go
+    /// only to the shard that owns the channel, instead of being broadcast to
+    /// every node of the cluster. Both ends of such a service must agree, so
+    /// use it only for services no LiveKit component (livekit-server, egress,
+    /// ingress, SIP) takes part in.
+    pub fn with_sharding(
+        redis: crabkit_redis::Client,
+        node_id: Option<&str>,
+        compress: Compress,
+        sharded: Option<fn(&str) -> bool>,
+    ) -> Self {
         let (ps, rx) = redis.pubsub();
+        let sharded_rx = sharded.map(|f| {
+            let (sps, srx) = redis.sharded_pubsub();
+            ((sps, f), srx)
+        });
+        let (sharded, srx) = match sharded_rx {
+            Some((s, rx)) => (Some(s), Some(rx)),
+            None => (None, None),
+        };
         let client_id = node_id.map_or_else(|| crate::new_id("CLI_"), str::to_owned);
         let server_id = node_id.map_or_else(|| crate::new_id("SRV_"), str::to_owned);
         let inner = Rc::new(Inner {
             redis,
             ps,
+            sharded,
             client_id,
             server_id,
             compress,
@@ -211,6 +264,9 @@ impl Bus {
             closed: Cell::new(false),
         });
         compio::runtime::spawn(dispatch(Rc::downgrade(&inner), rx)).detach();
+        if let Some(srx) = srx {
+            compio::runtime::spawn(dispatch(Rc::downgrade(&inner), srx)).detach();
+        }
         Self { inner }
     }
 
@@ -232,7 +288,7 @@ impl Bus {
 
     pub(crate) async fn subscribe(&self, ch: String, route: Route) -> Result<(), Error> {
         self.inner.routes.borrow_mut().insert(ch.clone(), route);
-        self.inner.ps.subscribe(&ch, SUBSCRIBE_TIMEOUT).await.map_err(|e| Error::new(Code::Unavailable, e.to_string()))
+        self.inner.pubsub_for(&ch).subscribe(&ch, SUBSCRIBE_TIMEOUT).await.map_err(|e| Error::new(Code::Unavailable, e.to_string()))
     }
 
     /// Listen for responses and bids of `service` (once per service).
@@ -268,7 +324,7 @@ impl Bus {
         for suffix in ["REQ", "RCLAIM", "STR"] {
             let ch = channel::rpc(m.service, m.method, &topic, suffix);
             if self.inner.routes.borrow_mut().remove(&ch).is_some() {
-                self.inner.ps.unsubscribe(&ch);
+                self.inner.pubsub_for(&ch).unsubscribe(&ch);
             }
         }
     }
@@ -296,12 +352,12 @@ impl Bus {
         value: &[u8],
     ) -> Result<(), Error> {
         let payload = wire::encode_raw(type_name, value, &format!("{method}.REQ"), &self.inner.compress);
-        self.inner.redis.publish(&channel::rpc(service, method, topic, "REQ"), &payload).await.map_err(Error::from)
+        self.inner.publish(&channel::rpc(service, method, topic, "REQ"), &payload).await
     }
 
     pub(crate) async fn publish<M: Message + Name>(&self, ch: &str, local: &str, msg: &M) -> Result<(), Error> {
         let payload = wire::encode(msg, local, &self.inner.compress);
-        self.inner.redis.publish(ch, &payload).await.map_err(Error::from)
+        self.inner.publish(ch, &payload).await
     }
 
     /// A single-server request, retried per `opts`.

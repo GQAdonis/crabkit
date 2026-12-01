@@ -1,0 +1,110 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3 -D warnings"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
+  arm64:
+    # the unit tests (io_uring included) on aarch64 hardware
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  fuzz:
+    # the fuzz tests also run (briefly) in `check`; here they run long
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --workspace --locked fuzz -- --nocapture
+        env:
+          FUZZ_ITERS: "300000"
+
+  e2e:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: e2e/go.mod
+          cache-dependency-path: e2e/go.sum
+      - run: cargo build --locked -p crabkit-server
+      - run: e2e/run.sh crabkit
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: e2e/*.log
+
+  cluster:
+    # two nodes sharing Redis, both key layouts; then split brain healing
+    needs: check
+    runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: e2e/go.mod
+          cache-dependency-path: e2e/go.sum
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-tools socat
+      - run: cargo build --locked -p crabkit-server
+      - run: e2e/run-cluster.sh direct
+      - run: KEYSPACE=native e2e/run-cluster.sh psrpc
+      - run: e2e/run-splitbrain.sh
+      - run: KEYSPACE=native e2e/run-splitbrain.sh
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-logs
+          path: e2e/*.log
+
+  docker:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: crabkit:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

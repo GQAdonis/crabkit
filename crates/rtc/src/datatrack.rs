@@ -18,6 +18,8 @@ use crate::state::{ParticipantState, Pid};
 /// Fixed part of the data track packet header.
 const HEADER_LEN: usize = 12;
 const MAX_NAME_LEN: usize = 256;
+/// Data track subscriptions (active and wished-for) per participant.
+pub(crate) const MAX_DATA_SUBS: usize = 1024;
 
 /// A published data track.
 #[derive(Debug)]
@@ -238,7 +240,7 @@ impl Engine {
     // ---------------------------------------------------------- subscribe
 
     pub(crate) fn on_update_data_subscription(&mut self, pid: Pid, req: pb::UpdateDataSubscription) {
-        for u in req.updates {
+        for u in req.updates.into_iter().take(MAX_DATA_SUBS) {
             if u.subscribe {
                 self.subscribe_data(pid, &u.track_sid);
             } else {
@@ -252,6 +254,9 @@ impl Engine {
     pub(crate) fn subscribe_data(&mut self, pid: Pid, sid: &str) {
         let Some(p) = self.parts.get_mut(&pid) else { return };
         if !p.data_subs.iter().any(|s| s.track_sid == sid) {
+            if p.data_subs.len() >= MAX_DATA_SUBS {
+                return;
+            }
             p.data_subs.push(DataSub { track_sid: sid.to_owned(), handle: None, allowed: None });
         }
         if !p.permission.can_subscribe {

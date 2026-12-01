@@ -47,9 +47,95 @@ pub async fn render(st: &Rc<ShardState>) -> Response {
         "Datagrams dropped on send (full socket buffer / no route)",
         &[("kind=\"send\"", sum(|s| s.udp_dropped)), ("kind=\"unroutable\"", sum(|s| s.udp_unroutable))],
     );
+    counter(
+        "crabkit_media_dropped_total",
+        "Media dropped under backpressure",
+        &[
+            ("kind=\"relay_batch\"", sum(|s| s.relay_dropped_batches)),
+            ("kind=\"relay_message\"", sum(|s| s.relay_dropped_msgs)),
+            ("kind=\"ice_tcp\"", sum(|s| s.tcp_dropped)),
+            ("kind=\"data\"", sum(|s| s.data_dropped)),
+        ],
+    );
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let svc = &st.svc;
+        let mut one = |name: &str, kind: &str, help: &str, v: f64| {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{{node_id=\"{node}\"}} {v}");
+        };
+        one("crabkit_tcp_connections", "gauge", "Open TCP connections (HTTP/WebSocket, ICE-TCP, TURN)", crate::limits::OPEN.load(Relaxed) as f64);
+        one("crabkit_tcp_connections_limit", "gauge", "TCP connections each shard accepts", svc.conn_limit as f64);
+        one("crabkit_tcp_connections_refused_total", "counter", "Connections refused by the connection limits", crate::limits::REFUSED.load(Relaxed) as f64);
+        one("crabkit_webhook_queued", "gauge", "Webhook events waiting to be dispatched", st.webhooks.queued() as f64);
+        one("crabkit_webhook_dropped_total", "counter", "Webhook events dropped on a full queue", crabkit_webhook::DROPPED.load(Relaxed) as f64);
+        one("crabkit_webhook_failed_total", "counter", "Webhook deliveries that failed every attempt", crabkit_webhook::FAILED.load(Relaxed) as f64);
+        one("crabkit_redis_connection_errors_total", "counter", "Redis commands failed on connection errors or timeouts", crabkit_redis::CONNECTION_ERRORS.load(Relaxed) as f64);
+        one("crabkit_cluster_rooms_evicted_total", "counter", "Local rooms given up because another node took them over while this node was cut off", crate::cluster::EVICTED_ROOMS.load(Relaxed) as f64);
+        one("crabkit_draining", "gauge", "1 while the node drains for shutdown", f64::from(u8::from(svc.draining.load(Relaxed))));
+        let hb = svc.last_heartbeat.load(Relaxed);
+        if hb > 0 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            one("crabkit_cluster_heartbeat_age_seconds", "gauge", "Seconds since the last successful cluster heartbeat", (now - hb) as f64);
+        }
+        let p = process_stats();
+        one("process_resident_memory_bytes", "gauge", "Resident memory size in bytes", p.rss as f64);
+        one("process_cpu_seconds_total", "counter", "User and system CPU time in seconds", p.cpu_seconds);
+        one("process_open_fds", "gauge", "Open file descriptors", p.open_fds as f64);
+        one("process_max_fds", "gauge", "File descriptor limit", p.max_fds as f64);
+        let _ = writeln!(
+            out,
+            "# HELP crabkit_build_info Build information\n# TYPE crabkit_build_info gauge\ncrabkit_build_info{{node_id=\"{node}\",version=\"{}\"}} 1",
+            crate::VERSION
+        );
+    }
+    let mailboxes = st.mesh.stats();
+    let _ = writeln!(out, "# HELP crabkit_shard_mailbox_depth Messages waiting in a shard's mailbox\n# TYPE crabkit_shard_mailbox_depth gauge");
+    for m in &mailboxes {
+        let _ = writeln!(out, "crabkit_shard_mailbox_depth{{node_id=\"{node}\",shard=\"{}\",lane=\"control\"}} {}", m.shard, m.control_depth);
+        let _ = writeln!(out, "crabkit_shard_mailbox_depth{{node_id=\"{node}\",shard=\"{}\",lane=\"media\"}} {}", m.shard, m.media_depth);
+    }
+    let _ = writeln!(out, "# HELP crabkit_shard_mailbox_dropped_total Media messages dropped on a full shard mailbox\n# TYPE crabkit_shard_mailbox_dropped_total counter");
+    for m in &mailboxes {
+        let _ = writeln!(out, "crabkit_shard_mailbox_dropped_total{{node_id=\"{node}\",shard=\"{}\"}} {}", m.shard, m.media_dropped);
+    }
     let _ = writeln!(out, "# HELP crabkit_shard_subscriber_sessions Subscriber sessions hosted per shard\n# TYPE crabkit_shard_subscriber_sessions gauge");
     for (i, s) in stats.iter().enumerate() {
         let _ = writeln!(out, "crabkit_shard_subscriber_sessions{{node_id=\"{node}\",shard=\"{i}\"}} {}", s.subscriber_sessions);
     }
     Response::bytes(200, "text/plain; version=0.0.4", out.into_bytes())
+}
+
+#[derive(Default)]
+struct ProcessStats {
+    rss: u64,
+    cpu_seconds: f64,
+    open_fds: u64,
+    max_fds: u64,
+}
+
+/// Standard `process_*` metrics from procfs.
+fn process_stats() -> ProcessStats {
+    let mut p = ProcessStats::default();
+    // SAFETY: sysconf has no preconditions
+    let (page, ticks) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_CLK_TCK)) };
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages) = statm.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())
+    {
+        p.rss = pages * page.max(1) as u64;
+    }
+    // fields after the parenthesised command name; utime and stime are 14 and 15
+    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+        && let Some((_, rest)) = stat.rsplit_once(')')
+    {
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let t = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        p.cpu_seconds = (t(11) + t(12)) as f64 / ticks.max(1) as f64;
+    }
+    p.open_fds = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count() as u64);
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into the stack struct
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        p.max_fds = lim.rlim_cur;
+    }
+    p
 }

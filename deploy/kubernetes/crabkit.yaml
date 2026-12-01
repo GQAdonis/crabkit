@@ -1,0 +1,111 @@
+# crabkit on Kubernetes: one pod per media node, on the host network.
+#
+# WebRTC media needs each node's public IP and a UDP/TCP port range per core,
+# which is simplest with hostNetwork and one pod per machine (as for
+# livekit-server). Signaling (port 7880) goes through your load balancer or
+# ingress with WebSocket support; media goes straight to the node.
+#
+# Before applying:
+#   1. Install deploy/seccomp-io-uring.json on every node as
+#      /var/lib/kubelet/seccomp/profiles/crabkit-io-uring.json
+#      (the runtime's default profile blocks io_uring).
+#   2. Create the config Secret:
+#        kubectl -n crabkit create secret generic crabkit-config --from-file=livekit.yaml
+#   3. Label the media nodes: kubectl label node <name> crabkit/media=true
+#   4. Apply the sysctls in deploy/README.md on those nodes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: crabkit
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: crabkit
+  namespace: crabkit
+  labels: { app: crabkit }
+spec:
+  selector:
+    matchLabels: { app: crabkit }
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # replace one media node at a time; each drains its calls first
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels: { app: crabkit }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "6789"
+    spec:
+      nodeSelector:
+        crabkit/media: "true"
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # must exceed crabkit.max_drain_time: SIGTERM starts a drain (no new
+      # rooms, /readyz turns 503, calls continue), rooms close when it ends
+      terminationGracePeriodSeconds: 1860
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/crabkit-io-uring.json
+      containers:
+        - name: crabkit
+          image: crabkit:latest # built from the Dockerfile; push to your registry and pin a digest
+          args: ["--config", "/etc/crabkit/livekit.yaml"]
+          env:
+            - name: NODE_IP
+              valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+          ports:
+            - { name: http, containerPort: 7880, protocol: TCP }
+            - { name: metrics, containerPort: 6789, protocol: TCP }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 7880 }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: 7880 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            # whole cores: crabkit pins one shard per core. Set
+            # crabkit.threads to the CPU count you give the pod.
+            requests: { cpu: "16", memory: 8Gi }
+            limits: { cpu: "16", memory: 16Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/crabkit, readOnly: true }
+      volumes:
+        - name: config
+          secret:
+            secretName: crabkit-config
+---
+# Signaling entry point (WebSocket + Twirp API). Point your load balancer or
+# ingress here; it must allow long-lived WebSocket connections.
+apiVersion: v1
+kind: Service
+metadata:
+  name: crabkit
+  namespace: crabkit
+spec:
+  selector: { app: crabkit }
+  ports:
+    - { name: http, port: 7880, targetPort: 7880, protocol: TCP }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: crabkit
+  namespace: crabkit
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: crabkit }

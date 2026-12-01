@@ -171,8 +171,9 @@ pub fn create_join_token(c: &Config, room: &str, identity: &str, recorder: bool)
         video.can_publish_data = Some(false);
     }
     let token = crabkit_auth::AccessToken::new(key, secret)
-        .identity(identity)
+        // grants() replaces the whole grant set, identity included: set it after
         .grants(crabkit_auth::ClaimGrants { video: Some(video), ..Default::default() })
+        .identity(identity)
         .ttl(Duration::from_secs(30 * 24 * 3600))
         .to_jwt();
     println!("Token: {token}");
@@ -181,7 +182,6 @@ pub fn create_join_token(c: &Config, room: &str, identity: &str, recorder: bool)
 
 /// `list-nodes`: the cluster's `nodes` hash as livekit-server prints it.
 pub fn list_nodes(c: &Config) -> ExitCode {
-    use crabkit_proto::Message;
     if !c.redis.is_configured() {
         eprintln!("redis is required for list-nodes");
         return ExitCode::FAILURE;
@@ -203,10 +203,12 @@ pub fn list_nodes(c: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let keyspace = c.crabkit.cluster_keyspace;
     let nodes = rt.block_on(async move {
         let r = crabkit_redis::Client::connect(opts).await.map_err(|e| e.to_string())?;
-        let all = r.hgetall("nodes").await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(all.into_iter().filter_map(|(_, v)| crabkit_proto::Node::decode(v.as_slice()).ok()).collect::<Vec<_>>())
+        let ks = crabkit_service::keyspace::Keyspace::new(keyspace);
+        let all = ks.all_nodes(&r).await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(all.into_iter().map(|(_, n)| n).collect::<Vec<_>>())
     });
     let nodes = match nodes {
         Ok(n) => n,

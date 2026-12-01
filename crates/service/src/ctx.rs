@@ -22,6 +22,16 @@ pub struct ServiceConfig {
     pub draining: std::sync::atomic::AtomicBool,
     /// shutting down: stop re-registering the node
     pub stopping: std::sync::atomic::AtomicBool,
+    /// tracks in + out on this node (sampled; LiveKit `limit.num_tracks`)
+    pub load_tracks: std::sync::atomic::AtomicU64,
+    /// media bytes/s in + out on this node (sampled; `limit.bytes_per_sec`)
+    pub load_bytes_per_sec: std::sync::atomic::AtomicU64,
+    /// Redis layout for cluster state
+    pub keyspace: crate::keyspace::Keyspace,
+    /// unix time of the last successful cluster heartbeat (0 = none yet)
+    pub last_heartbeat: std::sync::atomic::AtomicI64,
+    /// TCP connections each shard accepts (see [`crate::limits`])
+    pub conn_limit: usize,
     /// connected agent workers on this node (skip dispatch when zero)
     pub agent_workers: std::sync::atomic::AtomicUsize,
     /// embedded TURN (None = disabled)
@@ -82,6 +92,7 @@ pub struct ShardState {
     pub nodes: crate::nodes::NodeState,
     /// forward links to/from other crabkit nodes
     pub links: Rc<crate::links::Registry>,
+    pub limiter: Rc<crate::limits::ConnLimiter>,
 }
 
 impl ShardState {
@@ -146,11 +157,12 @@ impl ShardState {
                 ServiceEvent::ClaimsChanged { room, identity } => {
                     crate::rtc::refresh_token(self, &room, &identity, None);
                 }
-                ev @ (ServiceEvent::RoomUpsert(_) | ServiceEvent::RoomClosed(_)) => {
+                ev @ (ServiceEvent::RoomUpsert(_) | ServiceEvent::RoomClosed(_) | ServiceEvent::RoomEvicted(_)) => {
                     if self.redis.is_some() {
                         let copy = match &ev {
                             ServiceEvent::RoomUpsert(r) => ServiceEvent::RoomUpsert(r.clone()),
                             ServiceEvent::RoomClosed(n) => ServiceEvent::RoomClosed(n.clone()),
+                            ServiceEvent::RoomEvicted(n) => ServiceEvent::RoomEvicted(n.clone()),
                             _ => unreachable!(),
                         };
                         self.participant_event(copy);

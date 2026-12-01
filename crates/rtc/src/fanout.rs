@@ -136,6 +136,28 @@ pub enum Relay {
     FwdSpeakers { room: String, speakers: Vec<pb::SpeakerInfo> },
 }
 
+/// Which mailbox lane a cross-shard batch travels on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lane {
+    /// reliable, never dropped (session control, signalling, state)
+    Control,
+    /// best effort, dropped when the destination shard is behind
+    Media,
+}
+
+impl Relay {
+    /// Lane for this message: forwarded media and other traffic whose loss
+    /// the protocol already tolerates (keyframe requests are retried, stats
+    /// are periodic, lossy data is lossy) is best effort.
+    pub fn lane(&self) -> Lane {
+        match self {
+            Relay::Packet { .. } | Relay::KeyframeReq { .. } | Relay::SubStats { .. } => Lane::Media,
+            Relay::Data { kind: ChannelKind::Lossy | ChannelKind::DataTrack, .. } => Lane::Media,
+            _ => Lane::Control,
+        }
+    }
+}
+
 /// A downtrack's state as the home shard needs it for dynacast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownState {
@@ -256,7 +278,7 @@ impl Engine {
             }
             Relay::Signal { sub, msg } => {
                 if let Some(p) = self.parts.get(&sub.pid) {
-                    p.signal.push(*msg);
+                    p.signal.push(crate::SignalItem::Owned(*msg));
                 }
             }
             Relay::KeyframeReq { track, layer, codec } => {
@@ -265,10 +287,15 @@ impl Engine {
             Relay::SubState { sub, connected } => self.on_sub_state(sub.pid, connected, now),
             Relay::SubStats { sub, loss, rtt_ms } => self.on_sub_stats(sub.pid, loss, rtt_ms),
             Relay::DownState { sub, track, state } => {
-                if let Some(t) = self.tracks.get_mut(&track.key) {
-                    t.sub_states.insert(sub, state);
+                // only an existing subscription's state (a late report for a
+                // removed downtrack must not resurrect it)
+                let changed = self
+                    .tracks
+                    .get_mut(&track.key)
+                    .is_some_and(|t| t.sub_states.contains_key(&sub) && t.set_sub_state(sub, state));
+                if changed {
+                    self.update_dynacast(track.key, now);
                 }
-                self.update_dynacast(track.key, now);
             }
             Relay::FwdInfo { room, home, src, src_room, info, tracks } => {
                 self.on_fwd_info(room, home, src, *info, tracks, now);
@@ -439,6 +466,9 @@ impl Engine {
 
     fn sub_settings(&mut self, sub: SubId, track: TrackRef, disabled: bool, desired_max: Option<u8>, now: Instant) {
         let Some(dt) = self.subs.get_mut(&sub).and_then(|s| s.downtracks.get_mut(&track)) else { return };
+        if dt.disabled == disabled && desired_max.is_none_or(|l| l.min(2) == dt.selector.desired_max()) {
+            return; // nothing changes: no state report, no keyframe
+        }
         let was_disabled = dt.disabled;
         dt.disabled = disabled;
         dt.selector.set_paused(disabled || dt.bw_paused);
@@ -528,11 +558,8 @@ impl Engine {
             mid_to_track_id,
         });
         if let Some(ufrag) = new_ufrag {
-            // keep the old ufrag routable until the client switches over
-            self.ufrag_map.insert(ufrag.clone(), pc_id);
-            if let Some(pc) = self.pcs.get_mut(&pc_id) {
-                pc.ufrag = ufrag;
-            }
+            // keep the previous ufrag routable until the client switches over
+            self.add_ufrag(pc_id, ufrag);
         }
         self.sub_signal(sub, offer, now);
         let cands = self.pcs.get(&pc_id).map(|pc| pc.local_candidates_json()).unwrap_or_default();
@@ -911,7 +938,8 @@ impl Engine {
         self.sub_signal(sub, Resp::StreamStateUpdate(pb::StreamStateUpdate { stream_states: states }), now);
     }
 
-    /// Flush queued cross-shard messages, batched per destination.
+    /// Flush queued cross-shard messages, batched per destination and lane
+    /// (order within a lane is preserved).
     pub(crate) fn flush_outbox(&mut self) {
         if self.outbox.is_empty() {
             return;
@@ -921,19 +949,34 @@ impl Engine {
             return;
         };
         let mut msgs = std::mem::take(&mut self.outbox);
-        msgs.sort_by_key(|(s, _)| *s);
+        // stable: keeps per-lane order
+        msgs.sort_by_key(|(s, m)| (*s, m.lane()));
         let mut batch: Vec<Relay> = Vec::new();
-        let mut current = None;
-        for (shard, m) in msgs.drain(..) {
-            if current.is_some_and(|c| c != shard) {
-                tx(current.unwrap(), std::mem::take(&mut batch));
+        let mut current: Option<(u16, Lane)> = None;
+        let mut dropped = (0u64, 0u64);
+        let mut send = |to: (u16, Lane), batch: Vec<Relay>| {
+            let n = batch.len() as u64;
+            if !tx(to.0, batch, to.1) && to.1 == Lane::Media {
+                dropped.0 += 1;
+                dropped.1 += n;
             }
-            current = Some(shard);
+        };
+        for (shard, m) in msgs.drain(..) {
+            let key = (shard, m.lane());
+            if let Some(c) = current.filter(|c| *c != key) {
+                send(c, std::mem::take(&mut batch));
+            }
+            current = Some(key);
             batch.push(m);
         }
         if let Some(c) = current {
-            tx(c, batch);
+            send(c, batch);
         }
         self.outbox = msgs; // keep the allocation
+        if dropped.0 > 0 {
+            self.relay_dropped_batches += dropped.0;
+            self.relay_dropped_msgs += dropped.1;
+            tracing::debug!(batches = dropped.0, msgs = dropped.1, "cross-shard media dropped (destination behind)");
+        }
     }
 }

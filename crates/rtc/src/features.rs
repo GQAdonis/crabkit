@@ -66,6 +66,70 @@ pub fn mos(score: f64) -> f32 {
     }
 }
 
+/// Track permission entries honoured per SubscriptionPermission (further
+/// entries are ignored: nobody they name gains access).
+pub const MAX_TRACK_PERMISSIONS: usize = 4096;
+/// Track sids honoured per track permission entry.
+pub const MAX_PERMISSION_TRACKS: usize = 1024;
+
+#[derive(Debug, Default, Clone)]
+struct PermEntry {
+    all_tracks: bool,
+    tracks: rustc_hash::FxHashSet<String>,
+}
+
+impl PermEntry {
+    fn merge(&mut self, tp: &pb::TrackPermission) {
+        self.all_tracks |= tp.all_tracks;
+        if !self.all_tracks {
+            for s in tp.track_sids.iter().take(MAX_PERMISSION_TRACKS) {
+                if self.tracks.len() >= MAX_PERMISSION_TRACKS {
+                    break;
+                }
+                self.tracks.insert(s.clone());
+            }
+        }
+    }
+
+    fn allows(&self, track_sid: &str) -> bool {
+        self.all_tracks || self.tracks.contains(track_sid)
+    }
+}
+
+/// A publisher's subscription permissions, indexed by subscriber sid and
+/// identity (O(1) per check instead of scanning the permission list).
+#[derive(Debug, Default, Clone)]
+pub struct SubPermIndex {
+    all: bool,
+    by_sid: rustc_hash::FxHashMap<String, PermEntry>,
+    by_identity: rustc_hash::FxHashMap<String, PermEntry>,
+}
+
+impl SubPermIndex {
+    pub fn new(perm: &pb::SubscriptionPermission) -> Self {
+        let mut idx = Self { all: perm.all_participants, ..Default::default() };
+        if idx.all {
+            return idx;
+        }
+        for tp in perm.track_permissions.iter().take(MAX_TRACK_PERMISSIONS) {
+            if !tp.participant_sid.is_empty() {
+                idx.by_sid.entry(tp.participant_sid.clone()).or_default().merge(tp);
+            }
+            if !tp.participant_identity.is_empty() {
+                idx.by_identity.entry(tp.participant_identity.clone()).or_default().merge(tp);
+            }
+        }
+        idx
+    }
+
+    /// Whether the subscriber (`sid` / `identity`) may receive `track_sid`.
+    pub fn allows(&self, sid: &str, identity: &str, track_sid: &str) -> bool {
+        self.all
+            || self.by_sid.get(sid).is_some_and(|e| e.allows(track_sid))
+            || self.by_identity.get(identity).is_some_and(|e| e.allows(track_sid))
+    }
+}
+
 impl Engine {
     // ------------------------------------------------------------ quality
 
@@ -118,19 +182,21 @@ impl Engine {
             if !infos.iter().any(|(_, _, c)| *c) {
                 continue;
             }
+            let by_pid: rustc_hash::FxHashMap<Pid, usize> = infos.iter().enumerate().map(|(i, (p, _, _))| (*p, i)).collect();
+            let mut publishers: Vec<Pid> = Vec::new();
             for recv in &pids {
                 let Some(r) = self.parts.get(recv) else { continue };
                 if !r.ready() || r.protocol() <= 4 {
                     continue;
                 }
-                // self + publishers this receiver subscribes to
-                let publishers: Vec<Pid> =
-                    r.subscribed.iter().filter_map(|k| self.tracks.get(k)).map(|t| t.publisher).collect();
-                let mut updates: Vec<pb::ConnectionQualityInfo> = infos
-                    .iter()
-                    .filter(|(pid, _, _)| pid == recv || publishers.contains(pid))
-                    .map(|(_, i, _)| i.clone())
-                    .collect();
+                // self + publishers this receiver subscribes to (deduped)
+                publishers.clear();
+                publishers.push(*recv);
+                publishers.extend(r.subscribed.iter().filter_map(|k| self.tracks.get(k)).map(|t| t.publisher));
+                publishers.sort_unstable();
+                publishers.dedup();
+                let mut updates: Vec<pb::ConnectionQualityInfo> =
+                    publishers.iter().filter_map(|p| by_pid.get(p)).map(|i| infos[*i].1.clone()).collect();
                 if r.protocol() <= 10 {
                     for u in &mut updates {
                         if u.quality == pb::ConnectionQuality::Lost as i32 {
@@ -161,15 +227,8 @@ impl Engine {
         if s.recorder {
             return true;
         }
-        let Some(perm) = &p.sub_perm else { return true };
-        if perm.all_participants {
-            return true;
-        }
-        perm.track_permissions.iter().any(|tp| {
-            let who = (!tp.participant_sid.is_empty() && tp.participant_sid == s.sid)
-                || (!tp.participant_identity.is_empty() && tp.participant_identity == s.identity);
-            who && (tp.all_tracks || tp.track_sids.iter().any(|x| x == track_sid))
-        })
+        let Some(perm) = &p.sub_perm_index else { return true };
+        perm.allows(&s.sid, &s.identity, track_sid)
     }
 
     pub(crate) fn send_permission_update(&self, sub: Pid, key: TrackKey, allowed: bool) {
@@ -185,7 +244,7 @@ impl Engine {
     /// A publisher changed who may subscribe to its tracks.
     pub(crate) fn on_subscription_permission(&mut self, publisher: Pid, perm: pb::SubscriptionPermission) {
         let Some(p) = self.parts.get_mut(&publisher) else { return };
-        p.sub_perm = Some(perm);
+        p.set_sub_perm(Some(perm));
         self.recheck_data_permissions(publisher);
         let Some(p) = self.parts.get(&publisher) else { return };
         let room = p.room.clone();
