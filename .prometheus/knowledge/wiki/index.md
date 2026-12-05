@@ -6,5 +6,9 @@ okf_version: "0.2"
 
 ## SessionRecord
 
+* [Karpathy session 468b955f20aa](/karpathy-session-468b955f20aa48fb.md)
+* [Karpathy session 5617b21f1c96](/karpathy-session-5617b21f1c96b7e3.md)
 * [Karpathy session 709e24596d92](/karpathy-session-709e24596d920b03.md)
+* [Karpathy session 7e01d307f29e](/karpathy-session-7e01d307f29eec93.md)
 * [Karpathy session b2a5d982f31c](/karpathy-session-b2a5d982f31cf249.md)
+* [Karpathy session f3cbaf8ccde1](/karpathy-session-f3cbaf8ccde13f5f.md)

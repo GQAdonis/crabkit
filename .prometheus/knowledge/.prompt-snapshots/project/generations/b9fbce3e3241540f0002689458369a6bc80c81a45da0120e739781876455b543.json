@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "scope": "project",
+  "generation": "b9fbce3e3241540f0002689458369a6bc80c81a45da0120e739781876455b543",
+  "candidateCount": 4,
+  "byteCount": 13960,
+  "entries": [
+    {
+      "id": "karpathy-session-468b955f20aa48fb",
+      "title": "Karpathy session 468b955f20aa",
+      "content": "## Delta\n\nNothing has changed since my last message: the permission check stopped both attempts before anything ran. It flagged the deletions as \"Undermining Oversight\", most likely because deleting folders under `.claude/skills/` counts as changing Claude's own configuration. I haven't tried another way around it.\n\nAll the web and Flutter skills stay as you asked. These 9 native-mobile skills would come out, each from both `.agents/skills/` and `.claude/skills/`:\n- `expo-animation`, `expo-design-system`, `expo-native-ui`, `expo-router`, `expo-ui`\n- `swiftui-pro`, `android-compose-adaptive`, `android-edge-to-edge`, `vercel-react-native-skills`\n\nThe `prometheus-ui-ux` router still mentions these skills by name, but it only picks them for Expo, SwiftUI or Android code, which crabkit doesn't have. If the bootstrap is re-run later, it will reinstall them.\n\nYou can run the removal yourself from the prompt:\n\n```\n! for s in expo-animation expo-design-system expo-native-ui expo-router expo-ui swiftui-pro android-compose-adaptive android-edge-to-edge vercel-react-native-skills; do rm -rf .agents/skills/$s .claude/skills/$s; done\n```\n\nAfter that, I'll re-run `verify.sh` and commit the bootstrap (the `AGENTS.md` rules, the `CLAUDE.md` symlink, the hooks and settings, the `.prometheus/` logs, the waypoint, `versions.toml` and the trimmed UI skills) to `chore/openspec-init`. That commit also includes `.claude/settings.json` and the hooks, so the same check may block it too. If it does, you can approve it or commit it yourself.\n\n## Root Cause\n\nNo explicit root-cause section was captured; preserve this as a session record, not an inferred diagnosis.\n\n## Corrective Actions\n\nReview and promote only reusable findings.\n\n## Session Metadata\n\n- Harness: claude-code\n- Session: f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2\n- Captured: 2026-12-05T18:47:34.985220Z\n- Project: /Volumes/T7/Projects/references/crabkit\n\n## Changed Paths\n\n- .gitignore\n- AGENTS.md\n- CLAUDE.md\n- .agents/UI_UX_PROTOCOL.md\n- .agents/skills/android-compose-adaptive/\n- .agents/skills/android-edge-to-edge/\n- .agents/skills/better-accessibility/\n- .agents/skills/better-colors/\n- .agents/skills/better-interface/\n- .agents/skills/better-layout/\n- .agents/skills/better-typography/\n- .agents/skills/better-ui/\n- .agents/skills/better-writing/\n- .agents/skills/break/\n- .agents/skills/design-taste-frontend-v1/\n- .agents/skills/design-taste-frontend/\n- .agents/skills/explain-interface/\n- .agents/skills/expo-animation/\n- .agents/skills/expo-design-system/\n- .agents/skills/expo-native-ui/\n- .agents/skills/expo-router/\n- .agents/skills/expo-ui/\n- .agents/skills/flutter-build-responsive-layout/\n- .agents/skills/flutter-fix-layout-issues/\n- .agents/skills/flutter-setup-declarative-routing/\n- .agents/skills/flutter-setup-localization/\n- .agents/skills/full-output-enforcement/\n- .agents/skills/gpt-taste/\n- .agents/skills/high-end-visual-design/\n- .agents/skills/industrial-brutalist-ui/\n- .agents/skills/interface-review/\n- .agents/skills/minimalist-ui/\n- .agents/skills/prometheus-impeccable-core/\n- .agents/skills/prometheus-ui-review/\n- .agents/skills/prometheus-ui-ux/\n- .agents/skills/redesign-existing-projects/\n- .agents/skills/stitch-design-taste/\n- .agents/skills/swiftui-pro/\n- .agents/skills/ui-ux-pro-max/\n- .agents/skills/variant/\n",
+      "tags": [
+        "karpathy",
+        "session-learning"
+      ],
+      "links": [],
+      "sources": [
+        {
+          "resource": "session:f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2"
+        }
+      ],
+      "created_at": "2026-12-05T18:47:35.820374Z",
+      "updated_at": "2026-12-05T18:47:35.820374Z",
+      "revision": 0,
+      "entry_type": "SessionRecord",
+      "description": null,
+      "generated_by": "pk/1.11.0",
+      "extra": {}
+    },
+    {
+      "id": "karpathy-session-5617b21f1c96b7e3",
+      "title": "Karpathy session 5617b21f1c96",
+      "content": "## Delta\n\nNothing has changed since my last message: the permission check stopped both attempts before anything ran. It flagged the deletions as \"Undermining Oversight\", most likely because deleting folders under `.claude/skills/` counts as changing Claude's own configuration. I haven't tried another way around it.\n\nAll the web and Flutter skills stay as you asked. These 9 native-mobile skills would come out, each from both `.agents/skills/` and `.claude/skills/`:\n- `expo-animation`, `expo-design-system`, `expo-native-ui`, `expo-router`, `expo-ui`\n- `swiftui-pro`, `android-compose-adaptive`, `android-edge-to-edge`, `vercel-react-native-skills`\n\nThe `prometheus-ui-ux` router still mentions these skills by name, but it only picks them for Expo, SwiftUI or Android code, which crabkit doesn't have. If the bootstrap is re-run later, it will reinstall them.\n\nYou can run the removal yourself from the prompt:\n\n```\n! for s in expo-animation expo-design-system expo-native-ui expo-router expo-ui swiftui-pro android-compose-adaptive android-edge-to-edge vercel-react-native-skills; do rm -rf .agents/skills/$s .claude/skills/$s; done\n```\n\nAfter that, I'll re-run `verify.sh` and commit the bootstrap (the `AGENTS.md` rules, the `CLAUDE.md` symlink, the hooks and settings, the `.prometheus/` logs, the waypoint, `versions.toml` and the trimmed UI skills) to `chore/openspec-init`. That commit also includes `.claude/settings.json` and the hooks, so the same check may block it too. If it does, you can approve it or commit it yourself.\n\n## Root Cause\n\nNo explicit root-cause section was captured; preserve this as a session record, not an inferred diagnosis.\n\n## Corrective Actions\n\nReview and promote only reusable findings.\n\n## Session Metadata\n\n- Harness: claude-code\n- Session: f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2\n- Captured: 2026-12-05T18:42:31.006942Z\n- Project: /Volumes/T7/Projects/references/crabkit\n\n## Changed Paths\n\n- .gitignore\n- AGENTS.md\n- CLAUDE.md\n- .agents/UI_UX_PROTOCOL.md\n- .agents/skills/android-compose-adaptive/\n- .agents/skills/android-edge-to-edge/\n- .agents/skills/better-accessibility/\n- .agents/skills/better-colors/\n- .agents/skills/better-interface/\n- .agents/skills/better-layout/\n- .agents/skills/better-typography/\n- .agents/skills/better-ui/\n- .agents/skills/better-writing/\n- .agents/skills/break/\n- .agents/skills/design-taste-frontend-v1/\n- .agents/skills/design-taste-frontend/\n- .agents/skills/explain-interface/\n- .agents/skills/expo-animation/\n- .agents/skills/expo-design-system/\n- .agents/skills/expo-native-ui/\n- .agents/skills/expo-router/\n- .agents/skills/expo-ui/\n- .agents/skills/flutter-build-responsive-layout/\n- .agents/skills/flutter-fix-layout-issues/\n- .agents/skills/flutter-setup-declarative-routing/\n- .agents/skills/flutter-setup-localization/\n- .agents/skills/full-output-enforcement/\n- .agents/skills/gpt-taste/\n- .agents/skills/high-end-visual-design/\n- .agents/skills/industrial-brutalist-ui/\n- .agents/skills/interface-review/\n- .agents/skills/minimalist-ui/\n- .agents/skills/prometheus-impeccable-core/\n- .agents/skills/prometheus-ui-review/\n- .agents/skills/prometheus-ui-ux/\n- .agents/skills/redesign-existing-projects/\n- .agents/skills/stitch-design-taste/\n- .agents/skills/swiftui-pro/\n- .agents/skills/ui-ux-pro-max/\n- .agents/skills/variant/\n",
+      "tags": [
+        "karpathy",
+        "session-learning"
+      ],
+      "links": [],
+      "sources": [
+        {
+          "resource": "session:f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2"
+        }
+      ],
+      "created_at": "2026-12-05T18:47:36.614691Z",
+      "updated_at": "2026-12-05T18:47:36.614691Z",
+      "revision": 0,
+      "entry_type": "SessionRecord",
+      "description": null,
+      "generated_by": null,
+      "extra": {}
+    },
+    {
+      "id": "karpathy-session-709e24596d920b03",
+      "title": "Karpathy session 709e24596d92",
+      "content": "## Delta\n\nI ran `openspec init` (OpenSpec 2.3.0) on crabkit, with the skills installed inside the project. It set up seven of the eight tools you listed. Xiaomi MiMo Code/Desktop has no entry in OpenSpec's tool list, so it isn't covered directly.\n\n```\nopenspec init --tools claude,codex,opencode,kimi,minimax-code,zed,goose,agents --scope project\n```\n\n**What it created**\n- `openspec/`: `config.yaml` (schema `spec-driven`), plus empty `specs/` and `changes/archive/` folders.\n- `.agents/skills/`: 13 OpenSpec skills (propose, apply, archive, verify, explore and others). Codex, OpenCode, Kimi Code and Zed read their skills from this shared folder.\n- `.claude/skills/`, `.minimax/skills/` and `.goose/skills/`: OpenSpec placed the same 13 skills here for Claude Code, MiniMax Code and Goose. Git lists the entries without a trailing slash, which suggests they're links back to `.agents/skills/`.\n\n**Xiaomi MiMo Code/Desktop:** I added OpenSpec's generic `agents` target (\"Other / Universal\"), which writes the shared `.agents/skills/` folder. If MiMo reads skills from `.agents/skills/`, as many newer agents do, it will pick them up. I haven't confirmed that it does. If MiMo turns out to use its own folder, the skills can be linked there.\n\n**How to start a change in each tool**\n- Claude Code, OpenCode, MiniMax, Zed and Goose: `/openspec-propose \"idea\"`\n- Codex: `$openspec-propose \"idea\"`\n- Kimi Code: `/skill:openspec-propose \"idea\"`\n\nNothing is committed: `.agents/`, `.claude/`, `.goose/`, `.minimax/` and `openspec/` are all new, untracked files on `main`. Should I put them on a branch and commit them?\n\n## Root Cause\n\nNo explicit root-cause section was captured; preserve this as a session record, not an inferred diagnosis.\n\n## Corrective Actions\n\nReview and promote only reusable findings.\n\n## Session Metadata\n\n- Harness: claude-code\n- Session: f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2\n- Captured: 2026-12-05T18:31:24.407027Z\n- Project: /Volumes/T7/Projects/references/crabkit\n\n## Changed Paths\n\n- No changed paths detected.\n",
+      "tags": [
+        "karpathy",
+        "session-learning"
+      ],
+      "links": [],
+      "sources": [
+        {
+          "resource": "session:f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2"
+        }
+      ],
+      "created_at": "2026-12-05T18:31:34.749606Z",
+      "updated_at": "2026-12-05T18:31:34.749606Z",
+      "revision": 0,
+      "entry_type": "SessionRecord",
+      "description": null,
+      "generated_by": "pk/1.11.0",
+      "extra": {}
+    },
+    {
+      "id": "karpathy-session-b2a5d982f31cf249",
+      "title": "Karpathy session b2a5d982f31c",
+      "content": "## Delta\n\nI committed the OpenSpec setup, then created **crabkit-team** and installed its agent definitions for Claude Code, Codex, OpenCode, Kimi Code and MiniMax. That's two commits on the new branch `chore/openspec-init`, not pushed. The team definitions are written and pass the skill's validation, but I haven't checked that any tool actually loads them or that delegating to them works.\n\n**Commits**\n- `659951f`: OpenSpec setup for the 8 tool targets.\n- `60db252`: the five-role team, its definitions for each tool, and `AGENTS.md` / `CLAUDE.md` telling agents to route code work to the team.\n\n**Roles and what each may write**\n\n| Role | Writes to | Skills |\n|---|---|---|\n| `rust-implementer` | `crates/**`, `xtask/**`, `Cargo.toml`, `Cargo.lock`, `.cargo/**` | rust-workspace, rust-patterns, async-patterns, rust-testing, unsafe-checker, debugging, openspec |\n| `compat-verifier` | `e2e/**`, `bench/**` | e2e-testing, rust-profiling, flamegraphs, performance skills |\n| `docs-release` | `website/**`, `README.md`, `CHANGELOG.md`, `deploy/**`, `Dockerfile`, `.github/workflows/**`, `assets/**`, `demo/**` | documentation-and-adrs, ci-cd, git-workflow, shipping-and-launch |\n| `security-reviewer` | read-only; writes findings to `.agent-team/crabkit-team/reviews/security/**` | security-review, security-and-hardening, unsafe-checker |\n| `reviewer` | read-only; writes findings to `.agent-team/crabkit-team/reviews/code/**`, after all other roles finish | code-review-and-quality, rust-code-review, tokio-async-code-review |\n\nThe write areas don't overlap, so roles can work in parallel. Each role's instructions point at the commands CI runs (clippy with `-D warnings`, `cargo test --locked`, and the `e2e/run*.sh` suites). Those commands need Linux because crabkit uses io_uring. The prompts tell agents never to weaken a test to make it pass, and never to push tags or publish without your approval.\n\n**Where each tool's definitions are**\n- Claude Code: `.claude/agents/`\n- Codex: `.codex/agents/*.toml`, with underscores in the names (`rust_implementer`).\n- OpenCode: `.opencode/agents/`\n- Kimi Code: `.kimi-code/agents/`\n- MiniMax: `.minimax/agents/`. MiniMax only finds these if you launch it with `MINIMAX_DATA_DIR` set to the absolute path of `.minimax`. MiniMax's own CLI also has no confirmed way to pick a custom agent.\n- Zed, Goose and MiMo don't get definitions of their own. They read the routing note in `AGENTS.md` and follow the role instructions one after another.\n\n**Still open**\n- **No specific models are set**, only difficulty tiers (hard for the implementer and reviewers, medium for the others). Each tool uses its default model until you set one per role.\n- **Two folders are untracked and not committed:**\n  - `.agent-team/recovery/` holds the installer's rollback snapshots.\n  - `.prometheus/` holds session notes written by your knowledge hook.\n\n  Both are local data. I'd add them to `.gitignore`.\n\nShould I add those two folders to `.gitignore`, then push and open a PR?\n\n## Root Cause\n\nNo explicit root-cause section was captured; preserve this as a session record, not an inferred diagnosis.\n\n## Corrective Actions\n\nReview and promote only reusable findings.\n\n## Session Metadata\n\n- Harness: claude-code\n- Session: f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2\n- Captured: 2026-12-05T18:40:56.265530Z\n- Project: /Volumes/T7/Projects/references/crabkit\n\n## Changed Paths\n\n- .agent-team/recovery/\n",
+      "tags": [
+        "karpathy",
+        "session-learning"
+      ],
+      "links": [],
+      "sources": [
+        {
+          "resource": "session:f62fcf1d-5e1b-4f51-bd55-b9fd5ad7ffc2"
+        }
+      ],
+      "created_at": "2026-12-05T18:41:01.410723Z",
+      "updated_at": "2026-12-05T18:41:01.410723Z",
+      "revision": 0,
+      "entry_type": "SessionRecord",
+      "description": null,
+      "generated_by": "pk/1.11.0",
+      "extra": {}
+    }
+  ]
+}
