@@ -1,0 +1,11 @@
+{
+  "stage": "assess",
+  "completedAt": "2026-12-05T19:10:51Z",
+  "outputs": [
+    "assessment.md"
+  ],
+  "nextStage": "analyze",
+  "summaryForNext": "macOS port is mostly portable already (compio uses kqueue off Linux; sendmmsg/affinity cfg-gated; sockudo-ws avx2 x86_64-gated). Certain work: TCP_KEEPIDLE and sigtimedwait compile blockers (keep the 1 s drain tick), /proc+/sys stats, macOS CI (fork runs no Actions), aarch64-apple-darwin release + install.sh (line 58 refusal, line 105 TARGET), docs, demo serving via php -S. SO_REUSEPORT on macOS is load concentration only (signaling handoff exists); TURN 5-tuple consistency is an open B4 observation. Review: same-family only (cross-model judge refused, JUDGE_MODEL_COLLISION); macOS compile list beyond the two blockers is UNKNOWN until B4.",
+  "skipped": false,
+  "skipReason": null
+}

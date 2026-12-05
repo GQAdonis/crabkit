@@ -1,0 +1,13 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "round": 1,
+  "isolation_mode": "harness-native",
+  "judge_model": "claude-opus-5-5 (artifact-critic subagent)",
+  "producer_model": "claude-opus-5-5",
+  "cross_model_check": "same-family: rest gateway refused (JUDGE_MODEL_COLLISION, exit 4)",
+  "critical": 6,
+  "warning": 9,
+  "suggestion": 2,
+  "all_addressed_in_revision": true
+}
