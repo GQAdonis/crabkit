@@ -186,19 +186,19 @@ impl Pc {
     /// channel opens. Returns whether anything was written.
     pub fn send_data(&mut self, kind: ChannelKind, payload: &bytes::Bytes) -> bool {
         const MAX_PENDING: usize = 100_000;
-        match self.channel_for(kind) {
-            Some(cid) => match self.rtc.channel(cid) {
-                Some(mut ch) => ch.write(true, payload).is_ok(),
-                None => false,
-            },
-            None => {
-                if kind == ChannelKind::Reliable && self.pending_data_bytes + payload.len() <= MAX_PENDING {
-                    self.pending_data_bytes += payload.len();
-                    self.pending_data.push((kind, payload.clone()));
-                }
-                false
-            }
+        // A channel we created (subscriber PC) is known before its SCTP
+        // stream opens, and str0m hands it out only once open: queue in both
+        // cases, so a send right after connect isn't lost.
+        if let Some(cid) = self.channel_for(kind)
+            && let Some(mut ch) = self.rtc.channel(cid)
+        {
+            return ch.write(true, payload).is_ok();
         }
+        if kind == ChannelKind::Reliable && self.pending_data_bytes + payload.len() <= MAX_PENDING {
+            self.pending_data_bytes += payload.len();
+            self.pending_data.push((kind, payload.clone()));
+        }
+        false
     }
 
     /// Flush data queued for a channel that just opened.
@@ -430,5 +430,34 @@ mod tests {
         assert!(out.contains("a=ssrc:5 msid:PA_1|TR_1 TR_1"));
         assert!(!out.contains("a=msid:x y"));
         assert!(out.contains("a=msid:a b"), "other sections untouched");
+    }
+
+    /// Server-created channels are known before they open: reliable data
+    /// sent in that window (e.g. a PerformRpc request right after the
+    /// subscriber PC connects) must be queued, not dropped.
+    #[test]
+    fn reliable_data_queued_until_server_channel_opens() {
+        let provider = str0m::crypto::from_feature_flags();
+        let settings = RtcSettings {
+            cert: provider.dtls_provider.generate_certificate().expect("cert"),
+            candidates: Vec::new(),
+            tcp_candidates: Vec::new(),
+            enabled_codecs: vec!["audio/opus".into()],
+            ice_lite: true,
+        };
+        let mut pc = Pc::new(PcRole::Subscriber, &settings, Instant::now());
+        let mut api = pc.rtc.sdp_api();
+        let chans = add_server_channels(&mut api, false);
+        drop(api);
+        pc.channels.extend(chans);
+        assert!(pc.channel_for(ChannelKind::Reliable).is_some());
+
+        let msg = bytes::Bytes::from_static(b"rpc-request");
+        assert!(!pc.send_data(ChannelKind::Reliable, &msg));
+        assert_eq!(pc.pending_data.len(), 1, "reliable data before open is queued");
+        assert_eq!(pc.pending_data_bytes, msg.len());
+        // lossy data before open is dropped, as in LiveKit
+        assert!(!pc.send_data(ChannelKind::Lossy, &msg));
+        assert_eq!(pc.pending_data.len(), 1);
     }
 }
