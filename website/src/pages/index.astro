@@ -189,33 +189,31 @@ const suites = [
     <div class="wrap">
       <div class="section-head narrow" data-reveal>
         <h2>Run it in a minute</h2>
-        <p>Static Linux builds for x86_64 and aarch64. No runtime, no dependencies.</p>
+        <p>Static Linux builds and multi-arch images for x86_64 and aarch64. No runtime, no dependencies.</p>
       </div>
       <div class="install-box" data-reveal>
         <div class="tabs" role="tablist" aria-label="Install method">
-          <button role="tab" aria-selected="true" aria-controls="t-bin" id="tab-bin">Release binary</button>
-          <button role="tab" aria-selected="false" aria-controls="t-src" id="tab-src" tabindex="-1">From source</button>
+          <button role="tab" aria-selected="true" aria-controls="t-sh" id="tab-sh">Install script</button>
           <button role="tab" aria-selected="false" aria-controls="t-docker" id="tab-docker" tabindex="-1">Docker</button>
+          <button role="tab" aria-selected="false" aria-controls="t-src" id="tab-src" tabindex="-1">From source</button>
         </div>
-        <div class="panel" role="tabpanel" id="t-bin" aria-labelledby="tab-bin">
-          <pre><code><span class="c"># x86_64, fully static (musl). Use aarch64 for ARM.</span>
-curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-tar xzf crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-./crabkit-v0.1.0-x86_64-unknown-linux-musl/crabkit --dev</code></pre>
+        <div class="panel" role="tabpanel" id="t-sh" aria-labelledby="tab-sh">
+          <pre><code><span class="c"># picks your architecture, verifies the checksum, installs to /usr/local/bin</span>
+curl -fsSL https://crabkit.sockudo.io/install.sh | sh
+crabkit --dev</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="t-docker" aria-labelledby="tab-docker" hidden>
+          <pre><code><span class="c"># linux/amd64 and linux/arm64; io_uring needs the seccomp profile</span>
+curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
+docker run --rm --network host \
+  --security-opt seccomp=seccomp-io-uring.json \
+  sockudo/crabkit --dev</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="t-src" aria-labelledby="tab-src" hidden>
           <pre><code><span class="c"># stable Rust 1.85+</span>
 git clone https://github.com/sockudo/crabkit && cd crabkit
 cargo build --release -p crabkit-server
 ./target/release/crabkit --dev</code></pre>
-        </div>
-        <div class="panel" role="tabpanel" id="t-docker" aria-labelledby="tab-docker" hidden>
-          <pre><code><span class="c"># distroless, non-root; io_uring needs the bundled seccomp profile</span>
-git clone https://github.com/sockudo/crabkit && cd crabkit
-docker build -t crabkit .
-docker run --rm --network host \
-  --security-opt seccomp=deploy/seccomp-io-uring.json \
-  crabkit --dev</code></pre>
         </div>
         <button class="copy" type="button" data-copy>Copy</button>
       </div>

@@ -4,6 +4,19 @@ All notable changes to crabkit are recorded here. crabkit follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor releases may change
 `crabkit:` config keys and behaviour.
 
+## Unreleased
+
+### Added
+
+- `install.sh`: `curl -fsSL https://crabkit.sockudo.io/install.sh | sh` installs
+  the latest (or a given) release for the host's architecture after checking it
+  against `SHA256SUMS`. Attached to each release.
+- Multi-arch Docker images (`linux/amd64`, `linux/arm64`) of each release's
+  static binary on distroless: `sockudo/crabkit` on Docker Hub and
+  `ghcr.io/sockudo/crabkit`, tagged with the version, the minor line and
+  `latest`. Built by `.github/workflows/docker.yml` after each release, and
+  published for v0.1.0 as well.
+
 ## [0.1.0] - 2026-12-05
 
 The first public release: a LiveKit-compatible WebRTC SFU, rewritten in Rust.

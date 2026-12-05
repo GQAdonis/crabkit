@@ -1,7 +1,8 @@
 name: release
 
 # Linux executables for x86_64 and aarch64, glibc and static musl.
-# A `v*` tag builds them and publishes a GitHub release; a manual run only
+# A `v*` tag builds them, publishes a GitHub release (with install.sh and
+# SHA256SUMS) and then the Docker images (docker.yml); a manual run only
 # builds them (artifacts on the run).
 #
 # crabkit runs on io_uring (Linux 5.19+ recommended), so Linux is the only
@@ -95,11 +96,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: website/public/install.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - run: cat dist/*.sha256 > dist/SHA256SUMS && rm dist/*.sha256
+      - run: |
+          cat dist/*.sha256 > dist/SHA256SUMS && rm dist/*.sha256
+          cp website/public/install.sh dist/install.sh
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,3 +114,14 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes \
             $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)
+
+  docker:
+    if: github.ref_type == 'tag'
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

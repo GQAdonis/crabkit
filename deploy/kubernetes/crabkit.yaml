@@ -55,7 +55,7 @@ spec:
           localhostProfile: profiles/crabkit-io-uring.json
       containers:
         - name: crabkit
-          image: crabkit:latest # built from the Dockerfile; push to your registry and pin a digest
+          image: ghcr.io/sockudo/crabkit:0.1.0 # or sockudo/crabkit:0.1.0 on Docker Hub; pin a digest in production
           args: ["--config", "/etc/crabkit/livekit.yaml"]
           env:
             - name: NODE_IP
