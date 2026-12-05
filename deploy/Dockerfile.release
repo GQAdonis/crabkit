@@ -1,0 +1,24 @@
+# Release image: the static (musl) release binary on distroless, one per
+# architecture. Built by .github/workflows/docker.yml from a release's
+# archives; to build from source instead, use the top-level Dockerfile.
+#
+#   dist/amd64/crabkit  dist/arm64/crabkit   (extracted release binaries)
+#   docker buildx build -f deploy/Dockerfile.release --platform linux/amd64,linux/arm64 .
+#
+# Run with host networking and the io_uring seccomp profile:
+#   docker run --network host --security-opt seccomp=deploy/seccomp-io-uring.json \
+#     -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro sockudo/crabkit
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETARCH
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="crabkit" \
+      org.opencontainers.image.description="A drop-in, LiveKit-compatible WebRTC SFU written in Rust" \
+      org.opencontainers.image.url="https://crabkit.sockudo.io" \
+      org.opencontainers.image.source="https://github.com/sockudo/crabkit" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}"
+COPY --chmod=0755 dist/${TARGETARCH}/crabkit /usr/local/bin/crabkit
+EXPOSE 7880/tcp 7881/tcp 7882/udp 6789/tcp
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/crabkit"]
+CMD ["--config", "/etc/crabkit/livekit.yaml"]

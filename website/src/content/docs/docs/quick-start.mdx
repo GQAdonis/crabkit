@@ -13,12 +13,16 @@ then connects a client to it.
 1. **Get the binary.**
 
    <Tabs>
-     <TabItem label="Release binary">
+     <TabItem label="Install script">
      ```sh
-     # x86_64, fully static (musl). Replace x86_64 with aarch64 on ARM.
-     curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-     tar xzf crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-     cd crabkit-v0.1.0-x86_64-unknown-linux-musl
+     # detects the architecture, verifies the checksum, installs to /usr/local/bin
+     curl -fsSL https://crabkit.sockudo.io/install.sh | sh
+     ```
+     </TabItem>
+     <TabItem label="Docker">
+     ```sh
+     curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
+     alias crabkit='docker run --rm --network host --security-opt seccomp=seccomp-io-uring.json sockudo/crabkit'
      ```
      </TabItem>
      <TabItem label="From source">
@@ -26,7 +30,7 @@ then connects a client to it.
      # stable Rust with edition 2024 support (1.85+)
      git clone https://github.com/sockudo/crabkit && cd crabkit
      cargo build --release -p crabkit-server
-     cd target/release
+     sudo install -m755 target/release/crabkit /usr/local/bin/crabkit
      ```
      </TabItem>
    </Tabs>
@@ -35,7 +39,7 @@ then connects a client to it.
    secret `secret`, exactly like `livekit-server --dev`.
 
    ```sh
-   ./crabkit --dev
+   crabkit --dev
    ```
 
    It listens for signaling and the API on port 7880, and for media on one UDP
@@ -44,7 +48,7 @@ then connects a client to it.
 3. **Mint a join token.**
 
    ```sh
-   ./crabkit --dev create-join-token --room demo --identity alice
+   crabkit --dev create-join-token --room demo --identity alice
    ```
 
 4. **Connect a client.** Any LiveKit client SDK works. With the JavaScript SDK:
@@ -80,7 +84,7 @@ For anything beyond a local test, start crabkit with the config file you already
 use for livekit-server:
 
 ```sh
-./crabkit --config livekit.yaml
+crabkit --config livekit.yaml
 ```
 
 Then read [Migrating from livekit-server](/docs/migrating/) for the one thing that

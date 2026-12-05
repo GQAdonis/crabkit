@@ -101,13 +101,24 @@ peak RSS.
 **Requirements:** Linux with io_uring (5.19+ recommended) on x86_64 or
 aarch64. x86_64 builds target x86-64-v3 (AVX2; set in `.cargo/config.toml`).
 
-[Releases](https://github.com/sockudo/crabkit/releases) have executables for
-`x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl):
+Install the latest release (detects the architecture, verifies the checksum):
 
 ```sh
-curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-tar xzf crabkit-*.tar.gz && ./crabkit-*/crabkit --dev
+curl -fsSL https://crabkit.sockudo.io/install.sh | sh
+crabkit --dev
 ```
+
+Or run the multi-arch image (`linux/amd64`, `linux/arm64`), from Docker Hub
+(`sockudo/crabkit`) or GHCR (`ghcr.io/sockudo/crabkit`):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
+docker run --rm --network host --security-opt seccomp=seccomp-io-uring.json sockudo/crabkit --dev
+```
+
+[Releases](https://github.com/sockudo/crabkit/releases) also have the executables
+for `x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl), with
+`SHA256SUMS`.
 
 To build from source you need stable Rust with edition 2024 support (1.85+):
 

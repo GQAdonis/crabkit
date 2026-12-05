@@ -31,8 +31,10 @@ Download it from the [GitHub release](https://github.com/sockudo/crabkit/release
   limits, request deadlines, bounded webhook queues, and Prometheus metrics to
   alert on.
 - **Builds.** Static (musl) and glibc 2.28+ Linux executables for x86_64 and
-  aarch64, with checksums and separate debug info; a distroless container image;
-  Kubernetes and systemd files.
+  aarch64, with checksums and separate debug info; an
+  [install script](/docs/installation/#install-script); multi-arch
+  [Docker images](/docs/installation/#docker-images) (`sockudo/crabkit`,
+  `ghcr.io/sockudo/crabkit`); Kubernetes and systemd files.
 
 ### Fixed
 

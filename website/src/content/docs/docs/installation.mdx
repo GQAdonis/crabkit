@@ -6,6 +6,64 @@ description: Release binaries, container image, systemd and building from source
 crabkit runs on Linux only, because it is built on io_uring. Kernel 5.19 or newer
 is recommended.
 
+## Install script
+
+```sh
+curl -fsSL https://crabkit.sockudo.io/install.sh | sh
+```
+
+The script detects your architecture, downloads the latest release from GitHub,
+checks it against the release's `SHA256SUMS`, and installs `crabkit` to
+`/usr/local/bin` (using `sudo` if needed, or `~/.local/bin` without it). It
+refuses to install on a CPU without x86-64-v3 support and warns on kernels older
+than 5.19.
+
+| Variable | Flag | Default | Meaning |
+|---|---|---|---|
+| `CRABKIT_VERSION` | `--version` | latest release | Tag to install, such as `v0.1.0` |
+| `CRABKIT_INSTALL_DIR` | `--dir` | `/usr/local/bin` | Where to put the binary |
+| `CRABKIT_LIBC` | `--libc` | `musl` | `musl` (fully static) or `gnu` (glibc 2.28+) |
+
+```sh
+# a specific version into ~/bin
+curl -fsSL https://crabkit.sockudo.io/install.sh | sh -s -- --version v0.1.0 --dir ~/bin
+```
+
+You can read the script before running it at
+[crabkit.sockudo.io/install.sh](https://crabkit.sockudo.io/install.sh). It is
+also attached to each GitHub release.
+
+## Docker images
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published for every release.
+They contain the static release binary on distroless, run as a non-root user and
+read `/etc/crabkit/livekit.yaml` by default.
+
+| Registry | Image |
+|---|---|
+| Docker Hub | `sockudo/crabkit` |
+| GitHub Container Registry | `ghcr.io/sockudo/crabkit` |
+
+Tags: the version (`0.1.0`), the minor line (`0.1`) and `latest`.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
+docker run -d --name crabkit --network host \
+  --ulimit nofile=1048576 \
+  --security-opt seccomp=seccomp-io-uring.json \
+  -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro \
+  sockudo/crabkit:0.1.0
+```
+
+:::note[io_uring and seccomp]
+Docker's and containerd's default seccomp profiles block `io_uring_setup`,
+`io_uring_enter` and `io_uring_register`. `deploy/seccomp-io-uring.json` is the
+default profile plus those three calls.
+:::
+
+Use host networking (or publish the full per-core port ranges) so media reaches
+each core's UDP port directly. See [Networking and TURN](/docs/networking/).
+
 ## Release binaries
 
 Each [release](https://github.com/sockudo/crabkit/releases) has four builds:
@@ -35,29 +93,18 @@ sudo install -m755 crabkit-$tag-$target/crabkit /usr/local/bin/crabkit
 crabkit --version
 ```
 
-## Container image
+## Building the image yourself
 
-The repository's `Dockerfile` builds a distroless, non-root image. The default
-command reads `/etc/crabkit/livekit.yaml`.
+The repository's top-level `Dockerfile` builds the image from source (distroless,
+non-root):
 
 ```sh
 git clone https://github.com/sockudo/crabkit && cd crabkit
 docker build -t crabkit .
-docker run -d --name crabkit --network host \
-  --ulimit nofile=1048576 \
-  --security-opt seccomp=deploy/seccomp-io-uring.json \
-  -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro \
-  crabkit
 ```
 
-:::note[io_uring and seccomp]
-Docker's and containerd's default seccomp profiles block `io_uring_setup`,
-`io_uring_enter` and `io_uring_register`. `deploy/seccomp-io-uring.json` is the
-default profile plus those three calls.
-:::
-
-Use host networking (or publish the full per-core port ranges) so media reaches
-each core's UDP port directly. See [Networking and TURN](/docs/networking/).
+`deploy/Dockerfile.release` is what the published images use: it packages the
+release binaries instead of compiling.
 
 ## Kubernetes
 

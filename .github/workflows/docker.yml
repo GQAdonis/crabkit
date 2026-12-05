@@ -1,0 +1,109 @@
+name: docker
+
+# Multi-arch (linux/amd64, linux/arm64) images from a published release's
+# static musl binaries, pushed to:
+#   ghcr.io/<owner>/crabkit        always (GITHUB_TOKEN)
+#   docker.io/<DOCKERHUB_REPOSITORY> when the DOCKERHUB_USERNAME and
+#                                  DOCKERHUB_TOKEN secrets are set
+#                                  (repository variable DOCKERHUB_REPOSITORY,
+#                                  default sockudo/crabkit)
+# Tags: 0.1.0, 0.1 and latest (pre-releases get only their own tag).
+#
+# release.yml calls this after publishing; run it by hand to (re)build the
+# images of an existing release.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.1.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+      DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'sockudo/crabkit' }}
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Fetch release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "crabkit-$TAG-*-unknown-linux-musl.tar.gz" --pattern SHA256SUMS --dir rel
+          (cd rel && sha256sum --check --ignore-missing SHA256SUMS)
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch="${pair%%:*}" target="${pair#*:}-unknown-linux-musl"
+            mkdir -p "dist/$arch"
+            tar -xzf "rel/crabkit-$TAG-$target.tar.gz" -C rel
+            cp "rel/crabkit-$TAG-$target/crabkit" "dist/$arch/crabkit"
+          done
+          file dist/*/crabkit
+
+      - name: Image names and tags
+        id: meta
+        run: |
+          version="${TAG#v}"
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          images="ghcr.io/$owner/crabkit"
+          [ "$HAS_DOCKERHUB" = true ] && images="$images docker.io/$DOCKERHUB_REPOSITORY"
+          tags=""
+          for img in $images; do
+            tags="$tags,$img:$version"
+            case "$version" in
+              *-*) ;;  # pre-release: only its own tag
+              *) tags="$tags,$img:${version%.*},$img:latest" ;;
+            esac
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags#,}" >> "$GITHUB_OUTPUT"
+          echo "tags: ${tags#,}"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@v3
+        if: env.HAS_DOCKERHUB == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          provenance: false
+
+      - name: Smoke test
+        run: |
+          img="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/crabkit:${{ steps.meta.outputs.version }}"
+          for p in linux/amd64 linux/arm64; do
+            docker run --rm --platform "$p" "$img" --version
+          done
