@@ -37,9 +37,10 @@ jobs:
       DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'sockudo/crabkit' }}
       HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
+      # the workflow's own revision (the tag when release.yml calls it, the
+      # default branch when run by hand): Dockerfile.release doesn't depend on
+      # the version, and older tags may not have it
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
 
       - name: Fetch release binaries
         env:
