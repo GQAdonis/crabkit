@@ -1,0 +1,100 @@
+---
+title: Installation
+description: Release binaries, container image, systemd and building from source.
+---
+
+crabkit runs on Linux only, because it is built on io_uring. Kernel 5.19 or newer
+is recommended.
+
+## Release binaries
+
+Each [release](https://github.com/sockudo/crabkit/releases) has four builds:
+
+| Target | Links against | Runs on |
+|---|---|---|
+| `x86_64-unknown-linux-musl` | nothing (fully static) | any x86_64 distribution |
+| `x86_64-unknown-linux-gnu` | glibc 2.28+ | Debian 10, RHEL 8, Ubuntu 18.10 and later |
+| `aarch64-unknown-linux-musl` | nothing (fully static) | any aarch64 distribution |
+| `aarch64-unknown-linux-gnu` | glibc 2.28+ | Debian 10, RHEL 8, Ubuntu 18.10 and later |
+
+x86_64 builds target **x86-64-v3** (AVX2): Intel Haswell (2013) and AMD Excavator
+or newer.
+
+Each archive contains the `crabkit` binary, `LICENSE`, `README.md` and the
+`deploy/` folder. Debug info ships separately as `*.debug.xz`, and `SHA256SUMS`
+covers every file.
+
+```sh
+tag=v0.1.0
+target=x86_64-unknown-linux-musl
+curl -LO https://github.com/sockudo/crabkit/releases/download/$tag/crabkit-$tag-$target.tar.gz
+curl -LO https://github.com/sockudo/crabkit/releases/download/$tag/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar xzf crabkit-$tag-$target.tar.gz
+sudo install -m755 crabkit-$tag-$target/crabkit /usr/local/bin/crabkit
+crabkit --version
+```
+
+## Container image
+
+The repository's `Dockerfile` builds a distroless, non-root image. The default
+command reads `/etc/crabkit/livekit.yaml`.
+
+```sh
+git clone https://github.com/sockudo/crabkit && cd crabkit
+docker build -t crabkit .
+docker run -d --name crabkit --network host \
+  --ulimit nofile=1048576 \
+  --security-opt seccomp=deploy/seccomp-io-uring.json \
+  -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro \
+  crabkit
+```
+
+:::note[io_uring and seccomp]
+Docker's and containerd's default seccomp profiles block `io_uring_setup`,
+`io_uring_enter` and `io_uring_register`. `deploy/seccomp-io-uring.json` is the
+default profile plus those three calls.
+:::
+
+Use host networking (or publish the full per-core port ranges) so media reaches
+each core's UDP port directly. See [Networking and TURN](/docs/networking/).
+
+## Kubernetes
+
+`deploy/kubernetes/crabkit.yaml` is a DaemonSet on the host network, with probes,
+a drain-aware rollout and a PodDisruptionBudget. Use whole cores and the `static`
+CPU manager policy, and set `crabkit.threads` to the cores you give the pod.
+
+## systemd
+
+`deploy/crabkit.service` is a unit for VMs and bare metal:
+
+```sh
+sudo install -Dm644 deploy/crabkit.service /etc/systemd/system/crabkit.service
+sudo install -Dm644 livekit.yaml /etc/crabkit/livekit.yaml
+sudo systemctl daemon-reload
+sudo systemctl enable --now crabkit
+```
+
+Keep `TimeoutStopSec` above `crabkit.max_drain_time`, so a stop can drain
+calls before the process exits.
+
+## From source
+
+You need stable Rust with edition 2024 support (1.85+), plus `cmake` and `clang`
+for the TLS and allocator dependencies.
+
+```sh
+git clone https://github.com/sockudo/crabkit && cd crabkit
+cargo build --release -p crabkit-server
+./target/release/crabkit --version
+```
+
+The allocator is mimalloc by default. To switch:
+
+```sh
+cargo build --release -p crabkit-server --no-default-features --features jemalloc   # or snmalloc
+```
+
+At 250 subscribers, mimalloc and jemalloc were within noise of each other, and
+snmalloc used about 9% more CPU.

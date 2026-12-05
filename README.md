@@ -10,6 +10,13 @@
 </p>
 
 <p align="center">
+  <a href="https://crabkit.sockudo.io"><b>Website and docs</b></a> ·
+  <a href="https://crabkit.sockudo.io/docs/quick-start/">Quick start</a> ·
+  <a href="https://crabkit.sockudo.io/docs/benchmarks/">Benchmarks</a> ·
+  <a href="https://github.com/sockudo/crabkit/releases">Download</a>
+</p>
+
+<p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Status: early-stage" src="https://img.shields.io/badge/status-early--stage-orange.svg">
   <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux%20(io__uring)-lightgrey.svg">
@@ -49,6 +56,46 @@ thread-per-core), [str0m](https://github.com/algesten/str0m) (sans-IO WebRTC) an
   integration tests unmodified, plus end-to-end runs with LiveKit's egress,
   ingress, SIP and Agents.
 
+## Benchmarks
+
+At 250 subscribers in one room, crabkit has **2.8× lower median latency**, a
+**2.9× lower p99**, **13% less CPU time** and **half the memory** of
+livekit-server on the same 4 cores. Join time is on par.
+
+One publisher sends VP8-framed RTP at 240 pkt/s × 1200 B to N subscribers in a
+single room. Latency is the one-way time from publisher write to subscriber
+read, measured on the same clock. Hardware: one Ryzen 9 7950X (16 cores, 32
+threads). The server is pinned to 4 hardware threads and the clients (Go SDK,
+pion) to the other 28.
+
+| Subscribers | Latency p50 / p99, crabkit | Latency p50 / p99, livekit | CPU seconds, crabkit / livekit | Peak RSS, crabkit / livekit |
+|---:|---|---|---|---|
+| 20  | **0.58 / 1.26 ms** | 0.66 / 1.29 ms | **0.88** / 1.15 | – |
+| 100 | **0.98 / 1.94 ms** | 2.59 / 5.22 ms | **3.55** / 4.32 | – |
+| 250 | **2.30 / 4.6 ms**  | 6.49 / 13.5 ms | **9.0** / 10.4  | **308** / 655 MB |
+
+Sequential join latency (`bench/cmd/jointime`) is 12.6 ms for crabkit and
+11.6 ms for livekit.
+
+**Allocators.** At 250 subscribers, mimalloc v3 and jemalloc were within noise
+of each other, and snmalloc used about 9% more CPU. mimalloc is the default.
+Switch with `--no-default-features --features jemalloc` (or `snmalloc`).
+
+<details>
+<summary>Reproduce</summary>
+
+```sh
+cargo build --release -p crabkit-server && cp target/release/crabkit target/release/crabkit-mimalloc
+cd bench && go build -o bin/latency ./cmd/latency
+./run.sh crabkit-mimalloc latency --subscribers 250
+./run.sh livekit latency --subscribers 250   # needs livekit-server on PATH
+```
+
+`bench/run.sh` pins the server to `SERVER_CPUS` (default `0-3`) and the clients
+to `CLIENT_CPUS` (default `4-31`). It prints server CPU seconds, average CPU and
+peak RSS.
+</details>
+
 ## Quick start
 
 **Requirements:** Linux with io_uring (5.19+ recommended) on x86_64 or
@@ -58,7 +105,7 @@ aarch64. x86_64 builds target x86-64-v3 (AVX2; set in `.cargo/config.toml`).
 `x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl):
 
 ```sh
-curl -LO https://github.com/sockudo/crabkit/releases/download/<tag>/crabkit-<tag>-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
 tar xzf crabkit-*.tar.gz && ./crabkit-*/crabkit --dev
 ```
 
@@ -143,42 +190,6 @@ As in LiveKit, the server runs full ICE unless `rtc.use_ice_lite: true` is set.
 
 For a gradual rollout, add crabkit nodes to your existing Redis-backed
 livekit-server cluster. See [Clustering](#clustering).
-
-## Benchmarks
-
-One publisher sends VP8-framed RTP at 240 pkt/s × 1200 B to N subscribers in a
-single room. Latency is the one-way time from publisher write to subscriber
-read, measured on the same clock. Hardware: one Ryzen 9 7950X (16 cores, 32
-threads). The server is pinned to 4 hardware threads and the clients (Go SDK,
-pion) to the other 28.
-
-| Subscribers | Latency p50 / p99, crabkit | Latency p50 / p99, livekit | CPU seconds, crabkit / livekit | Peak RSS, crabkit / livekit |
-|---:|---|---|---|---|
-| 20  | **0.58 / 1.26 ms** | 0.66 / 1.29 ms | **0.88** / 1.15 | – |
-| 100 | **0.98 / 1.94 ms** | 2.59 / 5.22 ms | **3.55** / 4.32 | – |
-| 250 | **2.30 / 4.6 ms**  | 6.49 / 13.5 ms | **9.0** / 10.4  | **308** / 655 MB |
-
-Sequential join latency (`bench/cmd/jointime`) is 12.6 ms for crabkit and
-11.6 ms for livekit.
-
-**Allocators.** At 250 subscribers, mimalloc v3 and jemalloc were within noise
-of each other, and snmalloc used about 9% more CPU. mimalloc is the default.
-Switch with `--no-default-features --features jemalloc` (or `snmalloc`).
-
-<details>
-<summary>Reproduce</summary>
-
-```sh
-cargo build --release -p crabkit-server && cp target/release/crabkit target/release/crabkit-mimalloc
-cd bench && go build -o bin/latency ./cmd/latency
-./run.sh crabkit-mimalloc latency --subscribers 250
-./run.sh livekit latency --subscribers 250   # needs livekit-server on PATH
-```
-
-`bench/run.sh` pins the server to `SERVER_CPUS` (default `0-3`) and the clients
-to `CLIENT_CPUS` (default `4-31`). It prints server CPU seconds, average CPU and
-peak RSS.
-</details>
 
 ## Features
 

@@ -1,0 +1,61 @@
+/*
+  crabkit palette
+  ink     #13202F  deep-sea navy: text on light, ground on dark
+  paper   #F4F6F8  cool paper
+  shell   #E4572E  crab shell: the one accent (CTA, crabkit series)
+  slate   #5A6878  supporting text
+  tide    #8A97A6  comparison series (livekit-server)
+  line    #DCE2E8  hairlines
+*/
+:root {
+  --ck-font: 'Bricolage Grotesque Variable', ui-sans-serif, system-ui, sans-serif;
+  --ck-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', monospace;
+
+  --ck-ink: #13202f;
+  --ck-paper: #f4f6f8;
+  --ck-surface: #ffffff;
+  --ck-raised: #eaeef2;
+  --ck-text: #13202f;
+  --ck-muted: #556375;
+  --ck-line: #dce2e8;
+  --ck-shell: #d94b22;
+  --ck-shell-strong: #b83c17;
+  --ck-shell-soft: #fbe4dc;
+  --ck-tide: #8a97a6;
+  --ck-term: #0f1a26;
+  --ck-term-text: #d6dee7;
+
+  --ck-radius: 12px;
+  --ck-max: 1120px;
+  --ck-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme='dark'] {
+  --ck-paper: #0f1a26;
+  --ck-surface: #142231;
+  --ck-raised: #1b2b3d;
+  --ck-text: #e6ecf2;
+  --ck-muted: #9aa8b8;
+  --ck-line: #243649;
+  --ck-shell: #ff6b47;
+  --ck-shell-strong: #ff8a6b;
+  --ck-shell-soft: #3a2420;
+  --ck-tide: #5d6f83;
+  --ck-term: #0a131d;
+}
+
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 220ms;
+  animation-timing-function: var(--ck-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @view-transition {
+    navigation: none;
+  }
+}

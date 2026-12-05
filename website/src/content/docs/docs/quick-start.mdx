@@ -1,0 +1,88 @@
+---
+title: Quick start
+description: Run crabkit in development mode and connect a LiveKit client.
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+This gets a single crabkit node running on your machine with development keys,
+then connects a client to it.
+
+<Steps>
+
+1. **Get the binary.**
+
+   <Tabs>
+     <TabItem label="Release binary">
+     ```sh
+     # x86_64, fully static (musl). Replace x86_64 with aarch64 on ARM.
+     curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+     tar xzf crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+     cd crabkit-v0.1.0-x86_64-unknown-linux-musl
+     ```
+     </TabItem>
+     <TabItem label="From source">
+     ```sh
+     # stable Rust with edition 2024 support (1.85+)
+     git clone https://github.com/sockudo/crabkit && cd crabkit
+     cargo build --release -p crabkit-server
+     cd target/release
+     ```
+     </TabItem>
+   </Tabs>
+
+2. **Start it in development mode.** `--dev` installs the API key `devkey` with
+   secret `secret`, exactly like `livekit-server --dev`.
+
+   ```sh
+   ./crabkit --dev
+   ```
+
+   It listens for signaling and the API on port 7880, and for media on one UDP
+   port per core starting at 7882.
+
+3. **Mint a join token.**
+
+   ```sh
+   ./crabkit --dev create-join-token --room demo --identity alice
+   ```
+
+4. **Connect a client.** Any LiveKit client SDK works. With the JavaScript SDK:
+
+   ```js
+   import { Room } from 'livekit-client';
+
+   const room = new Room();
+   await room.connect('ws://localhost:7880', token);
+   await room.localParticipant.enableCameraAndMicrophone();
+   ```
+
+   The repository's `demo/` folder has a ready-made browser page, a Python bot and
+   a dev-only token endpoint.
+
+5. **Call the server API.** Server SDKs and the `lk` CLI talk to crabkit the same
+   way they talk to livekit-server:
+
+   ```sh
+   lk room list --url http://localhost:7880 --api-key devkey --api-secret secret
+   ```
+
+</Steps>
+
+:::danger[Never use `--dev` in production]
+`--dev` (and `development: true`) installs the public `devkey` / `secret` pair.
+Use real keys from your `livekit.yaml` instead.
+:::
+
+## Use your existing config
+
+For anything beyond a local test, start crabkit with the config file you already
+use for livekit-server:
+
+```sh
+./crabkit --config livekit.yaml
+```
+
+Then read [Migrating from livekit-server](/docs/migrating/) for the one thing that
+changes (media ports) and [Running in production](/docs/production/) for host
+tuning.

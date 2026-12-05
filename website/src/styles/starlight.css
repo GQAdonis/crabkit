@@ -1,0 +1,62 @@
+/* Starlight theme, mapped onto the crabkit palette. */
+:root {
+  --sl-font: var(--ck-font);
+  --sl-font-mono: var(--ck-mono);
+  --sl-text-h1: 2.5rem;
+  --sl-content-width: 46rem;
+
+  --sl-color-accent-low: #3a2420;
+  --sl-color-accent: #ff6b47;
+  --sl-color-accent-high: #ffd3c6;
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #e6ecf2;
+  --sl-color-gray-2: #c3cdd8;
+  --sl-color-gray-3: #9aa8b8;
+  --sl-color-gray-4: #5d6f83;
+  --sl-color-gray-5: #2c3e52;
+  --sl-color-gray-6: #1b2b3d;
+  --sl-color-black: #0f1a26;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #fbe4dc;
+  --sl-color-accent: #c4441d;
+  --sl-color-accent-high: #7a2a10;
+  --sl-color-white: #13202f;
+  --sl-color-gray-1: #1f2f40;
+  --sl-color-gray-2: #34465a;
+  --sl-color-gray-3: #556375;
+  --sl-color-gray-4: #8a97a6;
+  --sl-color-gray-5: #c9d2db;
+  --sl-color-gray-6: #eaeef2;
+  --sl-color-gray-7: #f4f6f8;
+  --sl-color-black: #ffffff;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+h1#_top {
+  font-variation-settings: 'opsz' 48;
+  letter-spacing: -0.015em;
+}
+
+.site-title {
+  view-transition-name: ck-brand;
+  color: var(--sl-color-white);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.site-title img {
+  height: 1.6rem;
+  width: auto;
+}
+
+.sl-markdown-content table {
+  font-size: 0.92em;
+}
+
+.sl-markdown-content td:has(> strong:only-child) {
+  white-space: nowrap;
+}
