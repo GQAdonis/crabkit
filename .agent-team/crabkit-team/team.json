@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 1,
+  "id": "crabkit-team",
+  "outcome": "Maintain and evolve crabkit: features, LiveKit protocol-compatibility fixes, performance work, docs site and releases, verified against LiveKit's integration suites and CI.",
+  "scope": "project",
+  "harness": "claude",
+  "roles": [
+    {
+      "id": "rust-implementer",
+      "description": "Implements Rust changes across the crabkit workspace crates.",
+      "prompt": "crabkit is a drop-in LiveKit-compatible SFU in Rust (compio/io_uring thread-per-core, str0m sans-IO WebRTC); Linux only. Read README.md, Cargo.toml and .github/workflows/ci.yml first. Use OpenSpec (openspec/) for non-trivial changes. Never break LiveKit wire/config/API compatibility without an explicit decision. Own Rust implementation in crates/** and xtask/**. Complete the whole change before verifying; then run, on Linux, the CI gates: cargo clippy --workspace --all-targets --locked (RUSTFLAGS -D warnings) and cargo test --workspace --locked, serialized (one cargo process at a time). Keep the media path share-nothing per core; justify any unsafe. Report changed files, commands run and their real output.",
+      "skills": [
+        "prometheus-prometheus-rust-workspace",
+        "rust-patterns",
+        "async-patterns",
+        "rust-testing",
+        "unsafe-checker",
+        "debugging-and-error-recovery",
+        "openspec"
+      ],
+      "owns": [
+        "crates/**",
+        "xtask/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/**"
+      ],
+      "inputs": [
+        "OpenSpec change or task with acceptance criteria"
+      ],
+      "outputs": [
+        "Rust crate changes",
+        "Clippy and unit/fuzz test evidence"
+      ],
+      "dependsOn": [],
+      "modelPolicy": {
+        "tier": "hard"
+      }
+    },
+    {
+      "id": "compat-verifier",
+      "description": "Proves LiveKit compatibility and performance with the e2e suites and benchmarks.",
+      "prompt": "crabkit is a drop-in LiveKit-compatible SFU in Rust (compio/io_uring thread-per-core, str0m sans-IO WebRTC); Linux only. Read README.md, Cargo.toml and .github/workflows/ci.yml first. Use OpenSpec (openspec/) for non-trivial changes. Never break LiveKit wire/config/API compatibility without an explicit decision. Own e2e/** and bench/**. After the implementation phase completes, build crabkit-server and run the relevant suites (e2e/run.sh crabkit, run-cluster.sh, run-splitbrain.sh, run-turn.sh, run-egress/ingress/sip/mixed as affected) and, for performance changes, bench/run.sh against livekit-server on pinned cores. Add or adjust Go/Python e2e tests only to cover real compatibility behavior; never weaken a test to pass. Report exact commands, pass/fail output and benchmark tables.",
+      "skills": [
+        "e2e-testing",
+        "rust-profiling",
+        "flamegraphs",
+        "m10-performance",
+        "performance-optimization",
+        "debugging-and-error-recovery"
+      ],
+      "owns": [
+        "e2e/**",
+        "bench/**"
+      ],
+      "inputs": [
+        "Implemented change",
+        "Affected LiveKit features"
+      ],
+      "outputs": [
+        "E2E/compat evidence",
+        "Benchmark results"
+      ],
+      "dependsOn": [
+        "rust-implementer"
+      ],
+      "modelPolicy": {
+        "tier": "medium"
+      }
+    },
+    {
+      "id": "docs-release",
+      "description": "Keeps website docs, README, changelog, deployment assets and release workflows consistent with behavior.",
+      "prompt": "crabkit is a drop-in LiveKit-compatible SFU in Rust (compio/io_uring thread-per-core, str0m sans-IO WebRTC); Linux only. Read README.md, Cargo.toml and .github/workflows/ci.yml first. Use OpenSpec (openspec/) for non-trivial changes. Never break LiveKit wire/config/API compatibility without an explicit decision. Own website/** (Astro), README.md, CHANGELOG.md, deploy/**, Dockerfile, .dockerignore and .github/workflows/**. Update docs and config references to match delivered behavior and compatibility claims; keep benchmark numbers tied to real runs. For release work, follow semver and the existing release.yml/docker.yml flow; never push tags or publish without explicit operator approval.",
+      "skills": [
+        "documentation-and-adrs",
+        "ci-cd-and-automation",
+        "git-workflow-and-versioning",
+        "shipping-and-launch"
+      ],
+      "owns": [
+        "website/**",
+        "README.md",
+        "CHANGELOG.md",
+        "deploy/**",
+        "Dockerfile",
+        ".dockerignore",
+        ".github/workflows/**",
+        "assets/**",
+        "demo/**"
+      ],
+      "inputs": [
+        "Delivered behavior and evidence"
+      ],
+      "outputs": [
+        "Updated documentation",
+        "Release artifacts and workflow changes"
+      ],
+      "dependsOn": [
+        "rust-implementer"
+      ],
+      "modelPolicy": {
+        "tier": "medium"
+      }
+    },
+    {
+      "id": "security-reviewer",
+      "description": "Reviews trust boundaries: tokens/auth, Twirp API, webhooks, TURN, signaling, Redis and network input parsing.",
+      "prompt": "crabkit is a drop-in LiveKit-compatible SFU in Rust (compio/io_uring thread-per-core, str0m sans-IO WebRTC); Linux only. Read README.md, Cargo.toml and .github/workflows/ci.yml first. Use OpenSpec (openspec/) for non-trivial changes. Never break LiveKit wire/config/API compatibility without an explicit decision. Read-only review of the completed diff. Focus on JWT/API-key auth, webhook signing, TURN credentials, untrusted packet/protocol parsing (RTP/RTCP/STUN/SDP/protobuf/JSON), resource exhaustion, unsafe code and secrets. Write findings with file:line, failure scenario and severity to your findings path only; do not edit source.",
+      "skills": [
+        "security-review",
+        "security-and-hardening",
+        "unsafe-checker"
+      ],
+      "owns": [
+        ".agent-team/crabkit-team/reviews/security/**"
+      ],
+      "inputs": [
+        "Implementation diff",
+        "Verification evidence"
+      ],
+      "outputs": [
+        "Evidence-backed security findings"
+      ],
+      "dependsOn": [
+        "rust-implementer"
+      ],
+      "modelPolicy": {
+        "tier": "hard"
+      }
+    },
+    {
+      "id": "reviewer",
+      "description": "Independently verifies acceptance criteria, correctness and code quality at the phase boundary.",
+      "prompt": "crabkit is a drop-in LiveKit-compatible SFU in Rust (compio/io_uring thread-per-core, str0m sans-IO WebRTC); Linux only. Read README.md, Cargo.toml and .github/workflows/ci.yml first. Use OpenSpec (openspec/) for non-trivial changes. Never break LiveKit wire/config/API compatibility without an explicit decision. Inspect the delivered diff and actual verification evidence after implementation, compat verification and docs are complete. Check correctness, async/io_uring hazards, compatibility regressions and test quality. Report concrete defects to your findings path; do not rewrite the implementation.",
+      "skills": [
+        "code-review-and-quality",
+        "rust-code-review",
+        "tokio-async-code-review"
+      ],
+      "owns": [
+        ".agent-team/crabkit-team/reviews/code/**"
+      ],
+      "inputs": [
+        "Implementation diff",
+        "Verification evidence"
+      ],
+      "outputs": [
+        "Review findings"
+      ],
+      "dependsOn": [
+        "rust-implementer",
+        "compat-verifier",
+        "docs-release",
+        "security-reviewer"
+      ],
+      "modelPolicy": {
+        "tier": "hard"
+      }
+    }
+  ]
+}
