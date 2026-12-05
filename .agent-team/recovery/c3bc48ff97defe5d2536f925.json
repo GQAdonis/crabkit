@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".minimax/agents/rust-implementer/agent.md",
+      "before": null,
+      "afterSha256": "aeb0cdf731b68bafbb1bd072404d04b232e0d428a65aaf8a561f1356d55cf106"
+    },
+    {
+      "file": ".minimax/agents/compat-verifier/agent.md",
+      "before": null,
+      "afterSha256": "30cc1bc569d873f6b069be1051cd382329264c1e47111223b65607e45905b87c"
+    },
+    {
+      "file": ".minimax/agents/docs-release/agent.md",
+      "before": null,
+      "afterSha256": "422b9672cfa3e2bc321724ce8e095195043c63b556f68ade61353842cd102a57"
+    },
+    {
+      "file": ".minimax/agents/security-reviewer/agent.md",
+      "before": null,
+      "afterSha256": "bad112f123d2fdffcc4b695a041823073db48b883b77b5ef4eae7f4167050f86"
+    },
+    {
+      "file": ".minimax/agents/reviewer/agent.md",
+      "before": null,
+      "afterSha256": "e8932980d52917ffa7a00b43627effb48807464c87a7fc0afda2dbfe40874984"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": "{\n  \"schemaVersion\": 1,\n  \"activeTeam\": \"crabkit-team\",\n  \"manifest\": \".agent-team/crabkit-team/team.json\",\n  \"target\": \"kimi\",\n  \"nativeDefinitions\": [\n    \".kimi-code/agents/rust-implementer.md\",\n    \".kimi-code/agents/compat-verifier.md\",\n    \".kimi-code/agents/docs-release.md\",\n    \".kimi-code/agents/security-reviewer.md\",\n    \".kimi-code/agents/reviewer.md\"\n  ],\n  \"instructionFiles\": [\n    \"AGENTS.md\",\n    \"CLAUDE.md\"\n  ],\n  \"delegation\": \"native-definitions\",\n  \"limitations\": [\n    \"Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.\",\n    \"When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.\",\n    \"Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API.\"\n  ]\n}\n",
+      "afterSha256": "97bf816f1bfa36aefa9e8ba61279ace7e0a9f643528023dd74e66f7f9c124513"
+    }
+  ]
+}

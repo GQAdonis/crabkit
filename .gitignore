@@ -6,3 +6,6 @@
 /website/node_modules
 /website/dist
 /website/.astro
+
+# agent tooling: track state, not transient locks
+/.prometheus/**/*.lock

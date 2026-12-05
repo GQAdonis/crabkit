@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".claude/agents/rust-implementer.md",
+      "before": null,
+      "afterSha256": "aeb0cdf731b68bafbb1bd072404d04b232e0d428a65aaf8a561f1356d55cf106"
+    },
+    {
+      "file": ".claude/agents/compat-verifier.md",
+      "before": null,
+      "afterSha256": "30cc1bc569d873f6b069be1051cd382329264c1e47111223b65607e45905b87c"
+    },
+    {
+      "file": ".claude/agents/docs-release.md",
+      "before": null,
+      "afterSha256": "422b9672cfa3e2bc321724ce8e095195043c63b556f68ade61353842cd102a57"
+    },
+    {
+      "file": ".claude/agents/security-reviewer.md",
+      "before": null,
+      "afterSha256": "bad112f123d2fdffcc4b695a041823073db48b883b77b5ef4eae7f4167050f86"
+    },
+    {
+      "file": ".claude/agents/reviewer.md",
+      "before": null,
+      "afterSha256": "e8932980d52917ffa7a00b43627effb48807464c87a7fc0afda2dbfe40874984"
+    },
+    {
+      "file": ".agent-team/crabkit-team/team.json",
+      "before": null,
+      "afterSha256": "e31f132c12e79b7370dd16ef5369c86a1049ab0a7f66b90ad3738c12366920ff"
+    },
+    {
+      "file": "AGENTS.md",
+      "before": null,
+      "afterSha256": "426cc1ffff0b89cd7048b89afe30abeff4c01f0a0e1e3cb3ba941ff4b4f41a69"
+    },
+    {
+      "file": "CLAUDE.md",
+      "before": null,
+      "afterSha256": "426cc1ffff0b89cd7048b89afe30abeff4c01f0a0e1e3cb3ba941ff4b4f41a69"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": null,
+      "afterSha256": "59166b7778cef9bee2cc244f6798db399fd2616c526537847fb79abfd5852dba"
+    }
+  ]
+}
