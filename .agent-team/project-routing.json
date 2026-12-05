@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "activeTeam": "crabkit-team",
+  "manifest": ".agent-team/crabkit-team/team.json",
+  "target": "minimax",
+  "nativeDefinitions": [
+    ".minimax/agents/rust-implementer/agent.md",
+    ".minimax/agents/compat-verifier/agent.md",
+    ".minimax/agents/docs-release/agent.md",
+    ".minimax/agents/security-reviewer/agent.md",
+    ".minimax/agents/reviewer/agent.md"
+  ],
+  "instructionFiles": [
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "delegation": "native-definitions",
+  "limitations": [
+    "Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.",
+    "When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.",
+    "Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API."
+  ]
+}

@@ -1,0 +1,139 @@
+{
+  "name": "crabkit",
+  "description": "A drop-in, LiveKit-compatible SFU written in Rust (thread-per-core on io_uring, sans-IO WebRTC).",
+  "activePhase": null,
+  "verificationMethod": "VLBV",
+  "__verificationMethod_note": "VLBV is the pack default for every phase (references/method-context.md). A per-phase deviation is a signed KBD-METHOD decision naming method, cadence and reason; it never changes this field.",
+  "worktreeRoot": "${HOME}/.claude/worktrees",
+  "maxChildDepth": 4,
+  "ux_profile": "advanced",
+  "focus_project_path": "/Volumes/T7/Projects/references/crabkit",
+  "spec_paths": [
+    "openspec/specs/**/*.md"
+  ],
+  "openspec_available": true,
+  "specBackend": "openspec",
+  "constraint_file": ".kbd-orchestrator/constraints.md",
+  "__command_note": "build_health_command, test_command and lint_command are candidate boundary-packet entries. Under VLBV they run once at the value-phase boundary (B4), never after an edit, task or change. Linux only: crabkit requires io_uring, so these commands (and e2e/run*.sh) must run on a Linux host, VM or CI runner.",
+  "build_health_command": "RUSTFLAGS=\"-D warnings\" cargo check --workspace --all-targets --locked",
+  "test_command": "RUSTFLAGS=\"-D warnings\" cargo test --workspace --locked",
+  "lint_command": "RUSTFLAGS=\"-D warnings\" cargo clippy --workspace --all-targets --locked",
+  "e2e_command": "cargo build --locked -p crabkit-server && e2e/run.sh crabkit",
+  "dev_command": "cargo run -p crabkit-server -- --dev",
+  "preferred_planning_agent": "claude-code",
+  "preferred_execution_agents": [
+    "claude-code",
+    "codex",
+    "opencode",
+    "kimi-code",
+    "minimax-code"
+  ],
+  "agent_team": {
+    "manifest": ".agent-team/crabkit-team/team.json",
+    "routing": ".agent-team/project-routing.json"
+  },
+  "model_policy": {
+    "registry": {
+      "small": {
+        "local": "Qwen3.5-9B-Q8_0",
+        "t4": "Qwen3.5-9B-Q8_0",
+        "l4": "Qwen3.5-9B-Q8_0"
+      },
+      "medium": {
+        "local": null,
+        "t4": "Qwen3.5-27B-Q4",
+        "l4": "Qwen3.5-35B-A3B-Q4"
+      },
+      "frontier": {
+        "local": "claude-opus-5-5",
+        "t4": "claude-opus-5-5",
+        "l4": "claude-opus-5-5"
+      }
+    },
+    "phases": {
+      "kbd-assess": "frontier",
+      "kbd-plan": "frontier",
+      "kbd-status": "small",
+      "kbd-reflect": "frontier",
+      "opsx-new": "small",
+      "opsx-apply-low": "small",
+      "opsx-apply-medium": "medium",
+      "opsx-apply-high": "frontier",
+      "opsx-verify": "medium",
+      "opsx-archive": "small",
+      "refiner-iterate": "small",
+      "refiner-evaluate": "medium",
+      "evolver-assess": "frontier",
+      "evolver-analyze": "frontier",
+      "evolver-plan": "frontier",
+      "evolver-execute-low": "small",
+      "evolver-execute-medium": "medium",
+      "evolver-execute-high": "frontier",
+      "evolver-reflect": "frontier",
+      "evolver-status": "small",
+      "creator-specify": "frontier",
+      "creator-plan": "frontier",
+      "creator-execute": "tiered",
+      "creator-reflect": "frontier",
+      "creator-persist": "small"
+    },
+    "active_environment": "local"
+  },
+  "agents_config": {
+    "claude-code": {
+      "entry": "Claude Code CLI; agents in .claude/agents",
+      "strengths": [
+        "planning",
+        "multi-file Rust changes",
+        "review"
+      ]
+    },
+    "codex": {
+      "entry": "OpenAI Codex CLI/app; agents in .codex/agents",
+      "strengths": [
+        "parallel isolated tasks via git worktrees"
+      ]
+    },
+    "opencode": {
+      "entry": "OpenCode CLI; agents in .opencode/agents",
+      "strengths": [
+        "quick targeted edits"
+      ]
+    },
+    "kimi-code": {
+      "entry": "Kimi Code CLI; agents in .kimi-code/agents",
+      "strengths": [
+        "implementation"
+      ]
+    },
+    "minimax-code": {
+      "entry": "MiniMax mcode with MINIMAX_DATA_DIR=<project>/.minimax",
+      "strengths": [
+        "implementation"
+      ]
+    },
+    "zed": {
+      "entry": "Zed agent; reads AGENTS.md routing",
+      "strengths": [
+        "interactive editing"
+      ]
+    },
+    "goose": {
+      "entry": "Goose; skills in .goose/skills",
+      "strengths": [
+        "terminal workflows"
+      ]
+    }
+  },
+  "workspace": {
+    "workspace_file": null,
+    "folders": [
+      {
+        "path": "/Volumes/T7/Projects/references/crabkit",
+        "role": "focus",
+        "purpose": "Active project — all KBD operations target this directory",
+        "write_access": true
+      }
+    ]
+  }
+}

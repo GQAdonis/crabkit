@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".opencode/agents/rust-implementer.md",
+      "before": null,
+      "afterSha256": "ccb9ed4aae985419231a32c802643f573ecf14f666dc0e8c44bf0c369c87e33c"
+    },
+    {
+      "file": ".opencode/agents/compat-verifier.md",
+      "before": null,
+      "afterSha256": "86a19697cccc031ad42e4fe109e965d501951837d66e04bc727ff064bb7f9360"
+    },
+    {
+      "file": ".opencode/agents/docs-release.md",
+      "before": null,
+      "afterSha256": "e442a80cc2152859d1f6c57054f2d7b78147fc1c61eaa364f6c27739b578c370"
+    },
+    {
+      "file": ".opencode/agents/security-reviewer.md",
+      "before": null,
+      "afterSha256": "4a60c973c7008f8a0aaae96d753dea4bfb4d91e98d2571a2873c504101463db5"
+    },
+    {
+      "file": ".opencode/agents/reviewer.md",
+      "before": null,
+      "afterSha256": "ca46928396ba4e9331910ee2f95c8e172f895713789f5c9bda4b89770f272a91"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": "{\n  \"schemaVersion\": 1,\n  \"activeTeam\": \"crabkit-team\",\n  \"manifest\": \".agent-team/crabkit-team/team.json\",\n  \"target\": \"codex\",\n  \"nativeDefinitions\": [\n    \".codex/agents/rust_implementer.toml\",\n    \".codex/agents/compat_verifier.toml\",\n    \".codex/agents/docs_release.toml\",\n    \".codex/agents/security_reviewer.toml\",\n    \".codex/agents/reviewer.toml\"\n  ],\n  \"instructionFiles\": [\n    \"AGENTS.md\",\n    \"CLAUDE.md\"\n  ],\n  \"delegation\": \"native-definitions\",\n  \"limitations\": [\n    \"Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.\",\n    \"When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.\",\n    \"Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API.\"\n  ]\n}\n",
+      "afterSha256": "bf0c65dd2b02a3637930618e7bcb5c74d502a3b018c171050327d47e84f21d7c"
+    }
+  ]
+}

@@ -6,3 +6,11 @@
 /website/node_modules
 /website/dist
 /website/.astro
+
+# agent tooling: track state, not transient locks
+/.prometheus/**/*.lock
+
+# prometheus-context-bootstrap
+.prometheus/.writer.lock
+.prometheus/.review-pending
+.claude/settings.json.bak.*

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "file": ".codex/agents/rust_implementer.toml",
+      "before": null,
+      "afterSha256": "3995d76cd9e75739268cd304ac7a0b0ee3fb0a047d95eb1c4e5d7fe4f9e44b2e"
+    },
+    {
+      "file": ".codex/agents/compat_verifier.toml",
+      "before": null,
+      "afterSha256": "19d2c8ee3e7a33e90eb19e0827ea3d944255c15930297d2c7feeba469b41f6a2"
+    },
+    {
+      "file": ".codex/agents/docs_release.toml",
+      "before": null,
+      "afterSha256": "8f1aa5f9683f36ea2cb83fa083fb7731e9cc4750b1034f624b27f0a97f551a46"
+    },
+    {
+      "file": ".codex/agents/security_reviewer.toml",
+      "before": null,
+      "afterSha256": "f7df8b44a36368a76a9f4f95bd390c146d4467591701a699f1b3923726cbbe29"
+    },
+    {
+      "file": ".codex/agents/reviewer.toml",
+      "before": null,
+      "afterSha256": "b18ac1fdc2c9011dff60211c91605e48d05b9649862bf338a10b071f8f832d4d"
+    },
+    {
+      "file": ".agent-team/project-routing.json",
+      "before": "{\n  \"schemaVersion\": 1,\n  \"activeTeam\": \"crabkit-team\",\n  \"manifest\": \".agent-team/crabkit-team/team.json\",\n  \"target\": \"claude\",\n  \"nativeDefinitions\": [\n    \".claude/agents/rust-implementer.md\",\n    \".claude/agents/compat-verifier.md\",\n    \".claude/agents/docs-release.md\",\n    \".claude/agents/security-reviewer.md\",\n    \".claude/agents/reviewer.md\"\n  ],\n  \"instructionFiles\": [\n    \"AGENTS.md\",\n    \"CLAUDE.md\"\n  ],\n  \"delegation\": \"native-definitions\",\n  \"limitations\": [\n    \"Native definition presence is not live invocation evidence. The active harness owns permissions, models, concurrency and delegation.\",\n    \"When delegation is unavailable, use selected role instructions sequentially and report it; builder-context review is not independent.\",\n    \"Zed external ACP agents use their native configuration; Zed parallel threads are not an automatic delegation API.\"\n  ]\n}\n",
+      "afterSha256": "563d4eaf26d59ccf62ee57bfccb41de4850533444a126295092dc3e03e02c32d"
+    }
+  ]
+}
