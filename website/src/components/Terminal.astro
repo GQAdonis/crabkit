@@ -1,0 +1,51 @@
+---
+// The hero's one orchestrated moment: the same command, with the binary swapped.
+const logs = [
+  ['INFO', 'starting crabkit 0.1.0 shards=16 port=7880'],
+  ['INFO', 'joined cluster node=ND_7fQx2kLm'],
+  ['INFO', 'psrpc: serving IOInfo'],
+  ['INFO', 'psrpc: serving Signal.RelaySignal'],
+];
+---
+
+<figure class="term" aria-label="Terminal: replacing livekit-server with crabkit, same config file">
+  <div class="term-bar" aria-hidden="true">
+    <span></span><span></span><span></span>
+    <p>node-03</p>
+  </div>
+  <pre class="term-body"><code><span class="p">$ </span><span class="bin" data-bin>crabkit</span><span class="args"> --config livekit.yaml</span><span class="caret" aria-hidden="true"></span>
+{logs.map(([lvl, msg]) => <span class="log" data-log><span class="lvl">{lvl}</span> {msg}{'\n'}</span>)}</code></pre>
+  <figcaption class="term-note" data-note>Same <code>livekit.yaml</code>. Same SDKs, API keys and webhooks.</figcaption>
+</figure>
+
+<script>
+  const term = document.querySelector<HTMLElement>('.term');
+  const bin = term?.querySelector<HTMLElement>('[data-bin]');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (term && bin && !reduce) {
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const run = async () => {
+      term.classList.add('is-typing');
+      bin.textContent = 'livekit-server';
+      await wait(900);
+      bin.classList.add('is-old');
+      await wait(450);
+      for (let i = 'livekit-server'.length; i >= 0; i--) {
+        bin.textContent = 'livekit-server'.slice(0, i);
+        await wait(28);
+      }
+      bin.classList.remove('is-old');
+      for (const ch of 'crabkit') {
+        bin.textContent += ch;
+        await wait(65);
+      }
+      await wait(350);
+      term.classList.remove('is-typing');
+      term.classList.add('is-run');
+    };
+    run();
+  } else {
+    term?.classList.add('is-run', 'is-static');
+  }
+</script>

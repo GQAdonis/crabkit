@@ -1,0 +1,44 @@
+---
+// One-way latency, publisher write to subscriber read, same clock.
+// Ryzen 9 7950X; server pinned to 4 hardware threads, clients on the other 28.
+const rows = [
+  { n: 20, ck: [0.58, 1.26], lk: [0.66, 1.29] },
+  { n: 100, ck: [0.98, 1.94], lk: [2.59, 5.22] },
+  { n: 250, ck: [2.3, 4.6], lk: [6.49, 13.5] },
+];
+const max = 14;
+const pct = (v: number) => `${((v / max) * 100).toFixed(2)}%`;
+const fmt = (v: number) => (v < 10 ? v.toFixed(2) : v.toFixed(1));
+---
+
+<figure class="bench" data-reveal>
+  <figcaption class="bench-legend">
+    <span><i class="sw ck"></i>crabkit</span>
+    <span><i class="sw lk"></i>livekit-server</span>
+    <span class="muted">Solid bar: median (p50). Light bar: p99. Milliseconds, lower is better.</span>
+  </figcaption>
+  {
+    rows.map((r) => (
+      <div class="bench-group" role="group" aria-label={`${r.n} subscribers`}>
+        <p class="bench-n">
+          <strong>{r.n}</strong> subscribers
+        </p>
+        {[
+          { name: 'crabkit', cls: 'ck', v: r.ck },
+          { name: 'livekit-server', cls: 'lk', v: r.lk },
+        ].map((s) => (
+          <div class={`bench-row ${s.cls}`}>
+            <span class="bench-who">{s.name}</span>
+            <span class="bench-track" aria-hidden="true">
+              <span class="bar p99" style={`--w:${pct(s.v[1])}`} />
+              <span class="bar p50" style={`--w:${pct(s.v[0])}`} />
+            </span>
+            <span class="bench-val">
+              {fmt(s.v[0])} <span class="muted">/ {fmt(s.v[1])} ms</span>
+            </span>
+          </div>
+        ))}
+      </div>
+    ))
+  }
+</figure>

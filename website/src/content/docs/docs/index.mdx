@@ -1,0 +1,64 @@
+---
+title: Introduction
+description: What crabkit is, how it relates to livekit-server, and where to start.
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+crabkit is a WebRTC media server (an SFU) that speaks LiveKit's protocol. It is a
+**rewrite in Rust**, not a fork: it reads the same configuration, accepts the same
+tokens, serves the same signaling, Twirp API and webhooks, and works with the
+official LiveKit SDKs, Agents, egress, ingress and SIP workers.
+
+You can replace a `livekit-server` binary with `crabkit` and keep your clients,
+backend and infrastructure as they are. You can also run both side by side in one
+Redis-backed cluster and migrate one node at a time.
+
+:::caution[Early-stage: v0.1]
+crabkit passes LiveKit's own integration suites (see
+[Compatibility and testing](/docs/compatibility/)), but it is young. Config keys
+under `crabkit:`, behaviour and internals may still change. Try it in staging
+before you put it in front of users.
+:::
+
+## Why it exists
+
+livekit-server is a solid Go server. crabkit asks what the same protocol looks
+like on a runtime built for one job: moving media packets from one publisher to
+many subscribers, using every core, without a garbage collector or shared locks
+on the media path.
+
+- **Drop-in.** Point it at your existing `livekit.yaml`.
+- **Fast at fan-out.** At 250 subscribers in one room, about **2.8× lower median
+  latency** and **half the memory** of livekit-server on the same 4 cores
+  ([benchmarks](/docs/benchmarks/)).
+- **Nothing shared on the media path.** Each core runs its own io_uring runtime,
+  UDP port and rooms.
+- **Mixes with livekit-server.** Both kinds of node can share one Redis and serve
+  each other's rooms.
+- **Tested against LiveKit's own suites.** `server-sdk-go`'s integration tests pass
+  unmodified, plus end-to-end runs with LiveKit's egress, ingress, SIP and Agents.
+
+## Where to start
+
+<CardGrid>
+  <LinkCard title="Quick start" description="Run a dev server and connect a client in a few minutes." href="/docs/quick-start/" />
+  <LinkCard title="Migrating from livekit-server" description="What stays the same, and the one thing that changes: ports." href="/docs/migrating/" />
+  <LinkCard title="What the rewrite changes" description="Runtime, I/O, fan-out and Redis, compared with livekit-server." href="/docs/rewrite/" />
+  <LinkCard title="Running in production" description="Host tuning, health checks, draining and failure behaviour." href="/docs/production/" />
+</CardGrid>
+
+## Requirements
+
+- Linux with io_uring (kernel 5.19 or newer recommended), on x86_64 or aarch64.
+- x86_64 builds target x86-64-v3 (AVX2).
+- Redis for multi-node clusters, as with livekit-server.
+
+## Part of the Sockudo family
+
+crabkit is one of the [Sockudo](https://github.com/sockudo) projects:
+protocol-compatible realtime servers in Rust. Its WebSocket layer is
+[sockudo-ws](https://github.com/sockudo/sockudo-ws).
+
+crabkit is an independent project. It is not affiliated with or endorsed by
+LiveKit, Inc. "LiveKit" is used only to describe protocol compatibility.

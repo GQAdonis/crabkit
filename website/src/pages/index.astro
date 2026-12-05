@@ -1,0 +1,264 @@
+---
+import Base from '../layouts/Base.astro';
+import Terminal from '../components/Terminal.astro';
+import BenchChart from '../components/BenchChart.astro';
+import Fanout from '../components/Fanout.astro';
+
+const engine = [
+  ['Language', 'Go, garbage collected', 'Rust, no garbage collector'],
+  ['Concurrency', 'Goroutines over shared memory, with locks', 'One pinned runtime per core; nothing shared on the media path'],
+  ['Network I/O', 'Go netpoller (epoll)', 'io_uring receive, sendmmsg transmit: one syscall per 64 packets'],
+  ['WebRTC', 'pion', 'str0m, a sans-IO WebRTC stack'],
+  ['Fan-out', 'Per-subscriber writes', 'A packet crosses to each core once as an Arc; cores send in parallel'],
+  ['Media ports', 'One UDP port, muxed', 'One UDP port per core, so ICE steers media to the right core'],
+  ['Redis', 'go-redis', 'Own pipelined client: RESP3, Cluster, Sentinel, sharded pub/sub'],
+];
+
+const suites = [
+  ['server-sdk-go integration tests, unmodified', '30 / 30 pass'],
+  ['LiveKit Python SDK on libwebrtc: simulcast, audio, data over UDP and ICE-TCP', 'pass'],
+  ['LiveKit Agents 1.9, single node and cluster dispatch', 'matches livekit-server'],
+  ['LiveKit egress, ingress and SIP workers (official images)', 'matches livekit-server'],
+  ['Redis standalone, Cluster and Sentinel; direct and psrpc forwarding', 'pass'],
+  ['A crabkit node and a livekit-server node in one cluster', 'pass'],
+];
+---
+
+<Base
+  title="crabkit: a LiveKit-compatible SFU, rewritten in Rust"
+  description="Swap the binary, keep everything else. crabkit is a WebRTC SFU in Rust that speaks LiveKit's protocol: same config, SDKs, Twirp API and webhooks, with lower latency and half the memory at fan-out."
+>
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <h1><span>Swap the binary.</span> <span>Keep everything else.</span></h1>
+        <p class="lede">
+          crabkit is a WebRTC media server, rewritten in Rust, that speaks LiveKit's protocol. Your
+          <code>livekit.yaml</code>, the official SDKs, the Twirp API, webhooks, Agents, egress, ingress and SIP all work
+          unchanged.
+        </p>
+        <div class="cta">
+          <a class="btn primary" href="/docs/quick-start/">Read the quick start</a>
+          <a class="btn" href="https://github.com/sockudo/crabkit">View on GitHub</a>
+        </div>
+        <p class="meta">Version 0.1.0 for Linux on x86_64 and aarch64, licensed Apache-2.0.</p>
+      </div>
+      <Terminal />
+    </div>
+  </section>
+
+  <section class="sdks">
+    <div class="wrap">
+      <p>
+        Clients connect with the official LiveKit SDKs, unchanged. Tested end to end with the JavaScript, Go and Python
+        (libwebrtc) SDKs, LiveKit Agents, and LiveKit's egress, ingress and SIP workers.
+      </p>
+    </div>
+  </section>
+
+  <section class="section" id="benchmarks">
+    <div class="wrap two">
+      <div class="section-head" data-reveal>
+        <h2>Faster as rooms grow</h2>
+        <p>
+          One publisher, up to 250 subscribers in one room, both servers on the same 4 cores. The bigger the room, the
+          wider the gap.
+        </p>
+        <p class="headline-stat"><strong>2.8×</strong> lower median latency at 250 subscribers</p>
+        <ul class="facts">
+          <li><strong>Half the memory:</strong> 308 MB peak against 655 MB.</li>
+          <li><strong>13% less CPU time</strong> for the same load.</li>
+          <li><strong>Join time on par:</strong> 12.6 ms against 11.6 ms.</li>
+        </ul>
+        <p class="small">
+          <a href="/docs/benchmarks/">Method, hardware and how to reproduce</a>
+        </p>
+      </div>
+      <BenchChart />
+    </div>
+  </section>
+
+  <section class="section alt" id="rewrite">
+    <div class="wrap">
+      <div class="section-head narrow" data-reveal>
+        <h2>Same protocol, different engine</h2>
+        <p>
+          crabkit isn't a fork. It's a rewrite from the wire protocol up, which reads the same config and answers the
+          same requests as livekit-server, on a runtime built for one job: moving packets from one publisher to many
+          subscribers across every core.
+        </p>
+      </div>
+      <div class="two engine-grid">
+        <div class="table-wrap" data-reveal>
+          <table class="compare">
+            <thead>
+              <tr><th scope="col"></th><th scope="col">livekit-server</th><th scope="col">crabkit</th></tr>
+            </thead>
+            <tbody>
+              {
+                engine.map(([k, a, b]) => (
+                  <tr>
+                    <th scope="row">{k}</th>
+                    <td>{a}</td>
+                    <td>{b}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <Fanout />
+      </div>
+      <p class="small more" data-reveal><a href="/docs/rewrite/">What the rewrite changes, in detail</a></p>
+    </div>
+  </section>
+
+  <section class="section" id="compatibility">
+    <div class="wrap two">
+      <div class="section-head" data-reveal>
+        <h2>Checked against LiveKit's own tests</h2>
+        <p>
+          Compatibility isn't claimed, it's tested: LiveKit's SDK suites and worker images run unmodified against crabkit,
+          and against livekit-server in the same setup for comparison.
+        </p>
+        <p class="small"><a href="/docs/compatibility/">See the full test matrix</a></p>
+      </div>
+      <ul class="suites" data-reveal>
+        {
+          suites.map(([what, result]) => (
+            <li>
+              <span>{what}</span>
+              <span class="result">{result}</span>
+            </li>
+          ))
+        }
+      </ul>
+    </div>
+  </section>
+
+  <section class="section alt" id="beyond">
+    <div class="wrap">
+      <div class="section-head narrow" data-reveal>
+        <h2>A few things livekit-server doesn't do</h2>
+      </div>
+      <dl class="beyond" data-reveal>
+        <div>
+          <dt>Move and forward participants</dt>
+          <dd>
+            <code>MoveParticipant</code> and <code>ForwardParticipant</code> work, across cores and across nodes. In LiveKit
+            these are Cloud-only.
+          </dd>
+        </div>
+        <div>
+          <dt>Mixed clusters</dt>
+          <dd>crabkit and livekit-server nodes share one Redis and serve each other's rooms, so you can migrate gradually.</dd>
+        </div>
+        <div>
+          <dt>Redis that scales out</dt>
+          <dd>An optional native keyspace spreads rooms over every Redis Cluster shard and uses sharded pub/sub.</dd>
+        </div>
+        <div>
+          <dt>TURN that isn't an open relay</dt>
+          <dd>The embedded TURN server relays only to the node's own media sockets, so it's safe on private networks.</dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="section" id="migrate">
+    <div class="wrap two">
+      <div class="section-head" data-reveal>
+        <h2>Migrate one node at a time</h2>
+        <p>
+          Nothing changes for clients. The only operational difference is that media ports are per core: open a range as
+          wide as your core count. <code>crabkit ports</code> prints it.
+        </p>
+        <p class="small"><a href="/docs/migrating/">Migration guide</a></p>
+      </div>
+      <ol class="steps" data-reveal>
+        <li>
+          <strong>Add a crabkit node</strong> to your Redis-backed livekit-server cluster, with the same config file.
+        </li>
+        <li><strong>Watch it serve rooms</strong> alongside your livekit-server nodes, through either node's API.</li>
+        <li><strong>Replace the rest</strong> as you gain confidence. Draining works the same way: SIGTERM, then wait.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="section install" id="install">
+    <div class="wrap">
+      <div class="section-head narrow" data-reveal>
+        <h2>Run it in a minute</h2>
+        <p>Static Linux builds for x86_64 and aarch64. No runtime, no dependencies.</p>
+      </div>
+      <div class="install-box" data-reveal>
+        <div class="tabs" role="tablist" aria-label="Install method">
+          <button role="tab" aria-selected="true" aria-controls="t-bin" id="tab-bin">Release binary</button>
+          <button role="tab" aria-selected="false" aria-controls="t-src" id="tab-src" tabindex="-1">From source</button>
+          <button role="tab" aria-selected="false" aria-controls="t-docker" id="tab-docker" tabindex="-1">Docker</button>
+        </div>
+        <div class="panel" role="tabpanel" id="t-bin" aria-labelledby="tab-bin">
+          <pre><code><span class="c"># x86_64, fully static (musl). Use aarch64 for ARM.</span>
+curl -LO https://github.com/sockudo/crabkit/releases/download/v0.1.0/crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+tar xzf crabkit-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+./crabkit-v0.1.0-x86_64-unknown-linux-musl/crabkit --dev</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="t-src" aria-labelledby="tab-src" hidden>
+          <pre><code><span class="c"># stable Rust 1.85+</span>
+git clone https://github.com/sockudo/crabkit && cd crabkit
+cargo build --release -p crabkit-server
+./target/release/crabkit --dev</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="t-docker" aria-labelledby="tab-docker" hidden>
+          <pre><code><span class="c"># distroless, non-root; io_uring needs the bundled seccomp profile</span>
+git clone https://github.com/sockudo/crabkit && cd crabkit
+docker build -t crabkit .
+docker run --rm --network host \
+  --security-opt seccomp=deploy/seccomp-io-uring.json \
+  crabkit --dev</code></pre>
+        </div>
+        <button class="copy" type="button" data-copy>Copy</button>
+      </div>
+      <p class="small after">
+        Then mint a token with <code>crabkit --dev create-join-token --room demo --identity alice</code> and connect any LiveKit
+        client to <code>ws://localhost:7880</code>.
+      </p>
+    </div>
+  </section>
+</Base>
+
+<script>
+  const tabs = [...document.querySelectorAll<HTMLButtonElement>('.tabs [role="tab"]')];
+  const select = (t: HTMLButtonElement) => {
+    for (const o of tabs) {
+      const on = o === t;
+      o.setAttribute('aria-selected', String(on));
+      o.tabIndex = on ? 0 : -1;
+      document.getElementById(o.getAttribute('aria-controls')!)!.hidden = !on;
+    }
+  };
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => select(t));
+    t.addEventListener('keydown', (e) => {
+      const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (!d) return;
+      const n = tabs[(i + d + tabs.length) % tabs.length];
+      select(n);
+      n.focus();
+    });
+  });
+
+  document.querySelector<HTMLButtonElement>('[data-copy]')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    const panel = document.querySelector<HTMLElement>('.install-box .panel:not([hidden]) code');
+    if (!panel) return;
+    const text = [...panel.childNodes]
+      .filter((n) => !(n instanceof HTMLElement && n.classList.contains('c')))
+      .map((n) => n.textContent)
+      .join('')
+      .trim();
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied';
+    setTimeout(() => (btn.textContent = 'Copy'), 1600);
+  });
+</script>
