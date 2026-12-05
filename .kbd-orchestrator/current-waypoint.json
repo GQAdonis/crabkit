@@ -1,8 +1,39 @@
 {
-  "phase": "spec",
+  "schemaVersion": "5",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 123,
+  "derivedRevision": 123,
+  "frontier": {
+    "b6eb14ec-6b06-49d5-ab17-3a89858265cf": 123
+  },
+  "conflictCount": 0,
+  "projectId": "3dcc936a-fc33-4055-871c-fbfaeee6f50b",
+  "runId": "macos-platform-support-20261205T190111Z",
+  "path": [
+    "macos-platform-support"
+  ],
+  "phaseIds": [
+    "macos-platform-support"
+  ],
+  "activePhaseId": "macos-platform-support",
+  "activePhase": "macos-platform-support",
+  "phase": "macos-platform-support",
+  "parentPhase": null,
+  "childPointer": null,
+  "change": null,
+  "currentTask": null,
   "status": "ready",
-  "task": null,
-  "waypoint": "bootstrap",
-  "updated": "2026-12-05",
-  "note": "Authoritative for position. tier-guard.sh reads .status; final artifact commands require a completed or release boundary."
+  "lifecycle": "ready",
+  "stageId": "execute",
+  "stageStatus": "IN_PROGRESS",
+  "completionMetric": "implementation",
+  "implementationCompleted": 6,
+  "implementationTotal": 6,
+  "planRevision": 1,
+  "revision": 123,
+  "exactNextCommand": "/kbd-assess macos-platform-support",
+  "nextChange": null,
+  "nextTask": null,
+  "updatedAt": "2026-12-05T20:07:45.360250Z"
 }

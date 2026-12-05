@@ -1,0 +1,95 @@
+{
+  "schemaVersion": "1",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 123,
+  "derivedRevision": 123,
+  "frontier": {
+    "b6eb14ec-6b06-49d5-ab17-3a89858265cf": 123
+  },
+  "conflictCount": 0,
+  "updatedAt": "2026-12-05T20:07:45.360250Z",
+  "cursor": [
+    "macos-platform-support",
+    "execute"
+  ],
+  "root": {
+    "type": "phase",
+    "id": "3dcc936a-fc33-4055-871c-fbfaeee6f50b",
+    "status": "ready",
+    "progress": {
+      "done": 6,
+      "total": 6
+    },
+    "children": [
+      {
+        "type": "phase",
+        "id": "macos-platform-support",
+        "canonicalId": "macos-platform-support",
+        "status": "PENDING",
+        "progress": {
+          "done": 6,
+          "total": 6
+        },
+        "children": [
+          {
+            "type": "change",
+            "id": "macos-portable-runtime",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 4,
+              "total": 4
+            }
+          },
+          {
+            "type": "change",
+            "id": "macos-host-metrics",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 2,
+              "total": 2
+            }
+          },
+          {
+            "type": "change",
+            "id": "macos-acceptance-harness",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 9,
+              "total": 9
+            }
+          },
+          {
+            "type": "change",
+            "id": "macos-ci",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 1,
+              "total": 1
+            }
+          },
+          {
+            "type": "change",
+            "id": "macos-release-install",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 2,
+              "total": 2
+            }
+          },
+          {
+            "type": "change",
+            "id": "macos-docs",
+            "status": "COMPLETE",
+            "progress": {
+              "done": 1,
+              "total": 1
+            }
+          }
+        ],
+        "annotations": []
+      }
+    ],
+    "annotations": []
+  }
+}

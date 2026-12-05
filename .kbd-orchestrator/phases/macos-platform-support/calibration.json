@@ -1,0 +1,24 @@
+{
+  "kind": "kbd.calibration-examples",
+  "phaseId": "macos-platform-support",
+  "source": "Operator-approved goals: user message 2026-12-05 \"yes, update the goals and run /kbd-assess\" accepting goals.md as revised; assessment.md reviewed in two adversarial rounds",
+  "positive": [
+    "On an Apple Silicon Mac running current macOS, clippy with warnings denied and cargo test pass (goals rule 1)",
+    "e2e/run.sh crabkit passes against a macOS build (goals rule 2)",
+    "Two browser participants in the demo room see and hear each other through a macOS crabkit (goals rule 3)",
+    "TURN works on a multi-shard macOS server; uneven load across shards is acceptable (goals rule 4)",
+    "Process memory, CPU, open fds and node load show real values on macOS (goals rule 5)",
+    "First SIGTERM drains, second forces exit, on macOS (goals rule 8a)"
+  ],
+  "rejectedOrDeferred": [
+    "macOS benchmarks and performance parity",
+    "Intel Macs",
+    "split-brain cluster scripts on macOS",
+    "Docker on macOS as the delivery path",
+    "single-accept listener redesign unless B4 shows misrouting"
+  ],
+  "rareCritical": [
+    "Any regression of Linux CI (goals rule 6)",
+    "Shutdown hang or abrupt participant drop on macOS"
+  ]
+}

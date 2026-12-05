@@ -1,0 +1,56 @@
+{
+  "status": "ok",
+  "gateway": "http://localhost:4000/v1",
+  "roles": {
+    "judge": {
+      "alias": "gpt-6.2-astra",
+      "identity": {
+        "providerConnectionId": "openai-proxy",
+        "providerId": "openai",
+        "modelId": "gpt-6.2-astra"
+      },
+      "source": "/Users/gqadonis/.prometheus/kbd/models.toml"
+    },
+    "critic": {
+      "alias": "k3.1-pro",
+      "identity": {
+        "providerConnectionId": "kimi-coding-plan",
+        "providerId": "moonshot",
+        "modelId": "k3.1-pro"
+      },
+      "source": "/Users/gqadonis/.prometheus/kbd/models.toml"
+    },
+    "backup": {
+      "alias": "mimo-v2.6-pro",
+      "identity": {
+        "providerConnectionId": "xiaomi-token-plan",
+        "providerId": "xiaomi",
+        "modelId": "mimo-v2.6-pro"
+      },
+      "source": "/Users/gqadonis/.prometheus/kbd/models.toml"
+    },
+    "generator": {
+      "alias": "kbd-frontier",
+      "source": "/Users/gqadonis/.prometheus/kbd/models.toml"
+    }
+  },
+  "providers_detected": [
+    "openai",
+    "gemini",
+    "groq",
+    "mistral",
+    "cohere",
+    "fireworks",
+    "openrouter"
+  ],
+  "classes_available": [
+    "small",
+    "medium",
+    "frontier"
+  ],
+  "distinct_models": 3,
+  "config_path": "/Users/gqadonis/.config/liter-llm/liter-llm-proxy.toml",
+  "config_exists": true,
+  "config_defects": [],
+  "checked_at": "2026-12-05T19:00:32Z"
+}

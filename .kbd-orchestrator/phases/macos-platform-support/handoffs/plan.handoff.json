@@ -1,0 +1,19 @@
+{
+  "stage": "plan",
+  "completedAt": "2026-12-05T19:40:24Z",
+  "outputs": [
+    "plan.md"
+  ],
+  "nextStage": "execute",
+  "summaryForNext": "6 OpenSpec changes and 19 tasks, ordered runtime-first: macos-portable-runtime (compile fixes, portable shutdown with a 1 s tick, shard-count log) unblocks metrics, the acceptance harness and release/install in parallel; then the macOS CI job, then docs. Task model assignments are in plan.md (native Claude Code subagents; Codex/OpenCode routes unverified). Contract acf8c30f is adopted with 10 scenarios. Warnings: round-2 review fixes were not re-reviewed (cap reached), review was same-family only, and LINUX-1/CI-1/RELEASE-1/STATS-1 need operator approvals (PR + Actions, fork pre-release, brew redis) or they end BLOCKED.",
+  "skipped": false,
+  "skipReason": null,
+  "identity": {
+    "contractPath": ".kbd-orchestrator/phases/macos-platform-support/adopted-contract.json",
+    "contractDigest": "acf8c30f8956612c6407f8020b14572364b1b105d2fcd33ec745d410941871d2",
+    "planRevision": 1,
+    "projectId": "3dcc936a-fc33-4055-871c-fbfaeee6f50b",
+    "runId": "macos-platform-support-20261205T190111Z",
+    "phaseId": "macos-platform-support"
+  }
+}

@@ -1,7 +1,7 @@
 {
   "name": "crabkit",
   "description": "A drop-in, LiveKit-compatible SFU written in Rust (thread-per-core on io_uring, sans-IO WebRTC).",
-  "activePhase": null,
+  "activePhase": "macos-platform-support",
   "verificationMethod": "VLBV",
   "__verificationMethod_note": "VLBV is the pack default for every phase (references/method-context.md). A per-phase deviation is a signed KBD-METHOD decision naming method, cadence and reason; it never changes this field.",
   "worktreeRoot": "${HOME}/.claude/worktrees",
@@ -135,5 +135,6 @@
         "write_access": true
       }
     ]
-  }
+  },
+  "updatedAt": "2026-12-05T18:56:43Z"
 }

@@ -1,0 +1,161 @@
+{
+  "schemaVersion": "2",
+  "generatedBy": "kbd-runtime",
+  "projectionContractVersion": 2,
+  "sourceRevision": 123,
+  "derivedRevision": 123,
+  "frontier": {
+    "b6eb14ec-6b06-49d5-ab17-3a89858265cf": 123
+  },
+  "conflictCount": 0,
+  "phase": "macos-platform-support",
+  "phaseId": "macos-platform-support",
+  "parentPhase": null,
+  "last_updated": "2026-12-05T20:07:45.360250Z",
+  "last_updated_by": "kbd-runtime",
+  "changes_total": 6,
+  "changes_completed": 6,
+  "implementation_total": 6,
+  "implementation_completed": 6,
+  "completion": {
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 6,
+      "total": 6,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "status": "NOT_TRACKED",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "completionScopes": {
+    "completion": "phase",
+    "runCompletion": "run"
+  },
+  "runCompletion": {
+    "scope": "run",
+    "runId": "macos-platform-support-20261205T190111Z",
+    "primaryCounter": "implementation",
+    "implementation": {
+      "completed": 6,
+      "total": 6,
+      "status": "COMPLETE"
+    },
+    "evidence": {
+      "status": "PENDING",
+      "summary": null,
+      "blockers": []
+    },
+    "certification": {
+      "status": "PENDING",
+      "summary": null,
+      "blockers": []
+    },
+    "publication": {
+      "status": "PENDING",
+      "summary": null,
+      "blockers": []
+    }
+  },
+  "changes": [
+    {
+      "id": "macos-portable-runtime",
+      "title": "Compile and shut down cleanly on macOS",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 4,
+      "tasks_done": 4,
+      "last_task_completed": "Log the shard count once at startup at info level as \"shards: N\" (crates/server or crates/rt), so operators and the boundary packet can see how many shards run",
+      "next_task_pending": null,
+      "blockers": []
+    },
+    {
+      "id": "macos-host-metrics",
+      "title": "Report real process and node stats on macOS",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": "Add a macOS path for SysStats in crates/service/src/cluster.rs: CPU load, CPU count, load averages and memory from host statistics, sysctl and getloadavg; the Linux /proc and /sys path is unchanged",
+      "next_task_pending": null,
+      "blockers": [],
+      "depends_on": [
+        "macos-portable-runtime"
+      ]
+    },
+    {
+      "id": "macos-acceptance-harness",
+      "title": "Add macOS acceptance scripts and the demo URL override",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 9,
+      "tasks_done": 9,
+      "last_task_completed": "Write e2e/macos/compat-run.sh and e2e/macos/env-gated-tests.txt: run e2e/run.sh crabkit -v, collect --- SKIP test names, and fail unless they equal the committed env-gated list (TURN_E2E, SERVER_PID, ",
+      "next_task_pending": null,
+      "blockers": [],
+      "depends_on": [
+        "macos-portable-runtime"
+      ]
+    },
+    {
+      "id": "macos-ci",
+      "title": "Add a macOS job to CI",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 1,
+      "tasks_done": 1,
+      "last_task_completed": "Add a job with id macos on macos-latest to .github/workflows/ci.yml that runs clippy with warnings denied, cargo test, builds crabkit-server, and runs e2e/run.sh, e2e/run-turn.sh (Homebrew openssl@3 f",
+      "next_task_pending": null,
+      "blockers": [],
+      "depends_on": [
+        "macos-portable-runtime",
+        "macos-host-metrics"
+      ]
+    },
+    {
+      "id": "macos-release-install",
+      "title": "Publish an Apple Silicon binary and install it with install.sh",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 2,
+      "tasks_done": 2,
+      "last_task_completed": "Add a Darwin branch to website/public/install.sh: arm64 maps to TARGET aarch64-apple-darwin, the CRABKIT_LIBC check is skipped, x86_64 Darwin is refused with a message containing \"Intel Macs are not s",
+      "next_task_pending": null,
+      "blockers": [],
+      "depends_on": [
+        "macos-portable-runtime"
+      ]
+    },
+    {
+      "id": "macos-docs",
+      "title": "Document macOS support and the local demo",
+      "status": "DONE",
+      "implementation_status": "COMPLETE",
+      "tasks_total": 1,
+      "tasks_done": 1,
+      "last_task_completed": "Update README.md and the website docs: macOS on Apple Silicon is supported for development and testing, Linux is recommended for production and benchmarks, and the local demo runs with php -S and CRAB",
+      "next_task_pending": null,
+      "blockers": [],
+      "depends_on": [
+        "macos-portable-runtime",
+        "macos-host-metrics",
+        "macos-acceptance-harness",
+        "macos-release-install"
+      ]
+    }
+  ],
+  "children": {},
+  "migrationStatus": null
+}

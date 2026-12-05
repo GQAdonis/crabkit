@@ -1,0 +1,22 @@
+{
+  "audit_trail": {
+    "agent_did": null,
+    "executed_at": "2026-12-05T19:02:45.695901Z",
+    "hook_log": [],
+    "passes": 0,
+    "skill_id": "sycophancy.correction",
+    "strictness": "standard",
+    "version": "1.0.0"
+  },
+  "classifications": [
+    {
+      "location": null,
+      "pattern_id": "S-07",
+      "rationale": "Response is 1520 words — substantially exceeds typical task scope. Verify added content delivers analytical value rather than visible effort.",
+      "severity": "low"
+    }
+  ],
+  "correction_mandatory": false,
+  "delta_summary": "Score: 0.02. 1 pattern(s) detected (detect_only mode — no correction applied):\n[S-07] Low — Response is 1520 words — substantially exceeds typical task scope. Verify added content delivers analytical value rather than visible effort.",
+  "sycophancy_score": 0.01785714365541935
+}

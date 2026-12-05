@@ -1,0 +1,12 @@
+{
+  "mode": "artifact",
+  "verdict": "BLOCK",
+  "round": 2,
+  "isolation_mode": "harness-native",
+  "cross_model_check": "same-family: rest gateway refused (JUDGE_MODEL_COLLISION, exit 4)",
+  "critical": 3,
+  "warning": 5,
+  "suggestion": 1,
+  "applied_in_revision": 3,
+  "re_reviewed": false
+}
